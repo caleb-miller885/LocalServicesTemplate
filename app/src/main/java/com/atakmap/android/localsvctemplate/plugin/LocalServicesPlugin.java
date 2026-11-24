@@ -99,12 +99,6 @@ public class LocalServicesPlugin implements IPlugin {
             registry.onItem(item);
     };
 
-    // Anything that changes the registry updates the landing pane's rows (once the pane is built).
-    private final Registry.Listener registryListener = () -> {
-        if (this.landing != null)
-            this.landing.refresh();
-    };
-
     private CheckBox localToggle;
     private EditText remoteAddress;
     private TextView output;
@@ -184,7 +178,6 @@ public class LocalServicesPlugin implements IPlugin {
                 ExclusionZoneTool.KEY_IS_EXCLUSION, AoZoneTool.KEY_IS_AO })
             for (MapItem item : mv.getRootGroup().deepFindItems(key, "true"))
                 registry.onItem(item);
-        registry.addListener(registryListener);
         detailsProvider = new DetailsProvider(mv.getContext(), registry);
         detailsProvider.register();
         // made now, not on the first render: it deletes coverage left on the map by an earlier
@@ -216,7 +209,8 @@ public class LocalServicesPlugin implements IPlugin {
         for (String type : ITEM_EVENTS)
             mv.getMapEventDispatcher().removeMapEventListener(type, itemListener);
         detailsProvider.unregister();
-        registry.removeListener(registryListener);
+        if (landing != null)
+            landing.dispose();
         if (nodeGroup != null) {
             mv.getRootGroup().removeGroup(nodeGroup);
             nodeGroup = null;
@@ -255,7 +249,6 @@ public class LocalServicesPlugin implements IPlugin {
                     .build();
         }
 
-        registryListener.onRegistryChanged();   // picks up zones edited while the pane was closed
 
         // if the plugin pane is not visible, show it!
         if (!uiService.isPaneVisible(templatePane)) {

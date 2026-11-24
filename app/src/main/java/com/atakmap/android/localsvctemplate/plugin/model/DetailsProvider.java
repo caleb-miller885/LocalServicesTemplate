@@ -49,9 +49,29 @@ public class DetailsProvider implements ExtraDetailsProvider, Registry.Listener 
         ExtraDetailsManager.getInstance().removeProvider(this);
     }
 
-    /** Redraws any details page that is open, e.g. a node was assigned to the zone shown. */
+    // Any registry change redraws the details page that is open, e.g. a node was assigned to
+    // the zone shown.
     @Override
-    public void onRegistryChanged() {
+    public void onNode(NodeDto node) {
+        redraw();
+    }
+
+    @Override
+    public void onWaypoint(WaypointDto waypoint) {
+        redraw();
+    }
+
+    @Override
+    public void onZone(ZoneDto zone) {
+        redraw();
+    }
+
+    @Override
+    public void onRemoved(String uid) {
+        redraw();
+    }
+
+    private void redraw() {
         ExtraDetailsManager.getInstance().updateProvider(this);
     }
 

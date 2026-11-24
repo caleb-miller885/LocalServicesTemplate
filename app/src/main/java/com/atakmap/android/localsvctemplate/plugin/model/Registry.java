@@ -12,9 +12,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Every node, waypoint and zone the plugin knows, by map item UID. It's fed by one map listener
- * (ITEM_ADDED / ITEM_REFRESH / ITEM_REMOVED → {@link #onItem} / {@link #remove}); the landing pane
- * and the details views read from here, and every change notifies the listeners so they redraw.
+ * Every node, waypoint and zone the plugin knows, by map item UID: the source of truth. It's fed
+ * by one map listener (ITEM_ADDED / ITEM_REFRESH / ITEM_REMOVED → {@link #onItem} /
+ * {@link #remove}), and tells its listeners exactly what changed, so the landing pane updates just
+ * that row.
  *
  * Assignment: a new zone starts with the nodes ticked in the node list; after that only
  * {@link #assign} changes it (the zone's tick boxes). A node that appears later starts unassigned
@@ -25,7 +26,17 @@ import java.util.Map;
 public class Registry {
 
     public interface Listener {
-        void onRegistryChanged();
+        /** A node was added, or its details or tick changed. */
+        void onNode(NodeDto node);
+
+        /** A waypoint was added. */
+        void onWaypoint(WaypointDto waypoint);
+
+        /** A zone was added or edited, or the nodes assigned to it changed. */
+        void onZone(ZoneDto zone);
+
+        /** A node, waypoint or zone has gone. A removed node is already off every zone. */
+        void onRemoved(String uid);
     }
 
     private final Map<String, NodeDto> nodes = new LinkedHashMap<>();
@@ -76,26 +87,31 @@ public class Registry {
     public void onItem(MapItem item) {
         String uid = item.getUID();
         if (NodeDto.isNode(item)) {
-            NodeDto known = nodes.get(uid);
-            if (known != null)
-                known.update();
+            NodeDto node = nodes.get(uid);
+            if (node != null)
+                node.update();
             else
-                nodes.put(uid, new NodeDto((Marker) item));
+                nodes.put(uid, node = new NodeDto((Marker) item));
+            for (Listener l : listeners())
+                l.onNode(node);
         } else if (WaypointDto.isWaypoint(item)) {
-            if (!waypoints.containsKey(uid))
-                waypoints.put(uid, new WaypointDto((Marker) item));
+            WaypointDto waypoint = waypoints.get(uid);
+            if (waypoint == null)
+                waypoints.put(uid, waypoint = new WaypointDto((Marker) item));
+            for (Listener l : listeners())
+                l.onWaypoint(waypoint);
         } else if (ZoneDto.kindOf(item) != null) {
-            if (!zones.containsKey(uid)) {
-                ZoneDto zone = new ZoneDto((Shape) item, ZoneDto.kindOf(item));
+            ZoneDto zone = zones.get(uid);
+            if (zone == null) {
+                zones.put(uid, zone = new ZoneDto((Shape) item, ZoneDto.kindOf(item)));
                 for (NodeDto n : nodes.values())
                     if (n.selected)
                         zone.nodes.add(n);
-                zones.put(uid, zone);
             }
-        } else {
-            return;   // not ours
+            for (Listener l : listeners())
+                l.onZone(zone);
         }
-        changed();
+        // anything else isn't ours
     }
 
     /** Ticks or unticks a node in the node list. */
@@ -103,7 +119,8 @@ public class Registry {
         if (node.selected == selected)
             return;
         node.selected = selected;
-        changed();
+        for (Listener l : listeners())
+            l.onNode(node);
     }
 
     /** Assigns a node to a zone, or takes it off. */
@@ -114,7 +131,8 @@ public class Registry {
             zone.nodes.add(node);
         else
             zone.nodes.remove(node);
-        changed();
+        for (Listener l : listeners())
+            l.onZone(zone);
     }
 
     /** Removes a node, waypoint or zone by UID; does nothing if it isn't one of ours. */
@@ -124,18 +142,24 @@ public class Registry {
             for (ZoneDto z : zones.values())
                 z.nodes.remove(node);
         if (node != null | waypoints.remove(uid) != null | zones.remove(uid) != null)
-            changed();
+            for (Listener l : listeners())
+                l.onRemoved(uid);
     }
 
     public void clear() {
-        nodes.clear();
-        waypoints.clear();
-        zones.clear();
-        changed();
+        for (String uid : allUids())
+            remove(uid);
     }
 
-    private void changed() {
-        for (Listener l : new ArrayList<>(listeners))
-            l.onRegistryChanged();
+    private List<String> allUids() {
+        List<String> uids = new ArrayList<>(nodes.keySet());
+        uids.addAll(waypoints.keySet());
+        uids.addAll(zones.keySet());
+        return uids;
+    }
+
+    /** A copy, so a listener can add or remove listeners while being told. */
+    private List<Listener> listeners() {
+        return new ArrayList<>(listeners);
     }
 }

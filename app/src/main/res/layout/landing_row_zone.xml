@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- One list row: title and detail on the left, a short status word on the right.
-     Tall enough to hit with a gloved finger. Rows with a checklist (zones) get a chevron that
-     opens the tick boxes underneath. -->
+<!-- A zone's row: name and summary, its kind on the right, and a chevron that opens the
+     checklist of nodes underneath. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
@@ -15,15 +14,6 @@
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingLeft="12dp">
-
-        <!-- rows that can be selected (nodes): ticked nodes go to the next area drawn -->
-        <CheckBox
-            android:id="@+id/row_select"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginRight="4dp"
-            android:focusable="false"
-            android:visibility="gone" />
 
         <LinearLayout
             android:layout_width="0dp"
@@ -50,6 +40,7 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
+        <!-- a short status word; bold white when it needs attention -->
         <TextView
             android:id="@+id/row_status"
             android:layout_width="wrap_content"
@@ -59,18 +50,19 @@
             android:letterSpacing="0.05"
             android:textSize="12sp" />
 
-        <!-- open / close the checklist; a big target, separate from the row's pan-to tap -->
+        <!-- open / close the node checklist; a big target, separate from the row's pan-to tap -->
         <TextView
             android:id="@+id/row_expand"
             android:layout_width="48dp"
             android:layout_height="52dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:gravity="center"
+            android:text="▾"
             android:textColor="@color/text_secondary"
-            android:textSize="18sp"
-            android:visibility="gone" />
+            android:textSize="18sp" />
     </LinearLayout>
 
+    <!-- every node, ticked if it's assigned to this zone -->
     <LinearLayout
         android:id="@+id/row_checks"
         android:layout_width="match_parent"
