@@ -22,9 +22,10 @@ import com.atakmap.android.maps.MapItem;
  * It is styled like ATAK's own fields (yellow heading, plain value). ATAK decides where the
  * section goes: the plugin slot, below Remarks.
  *
- * Returns null for any item that isn't ours, so other markers and shapes are left alone.
+ * Returns null for any item that isn't ours, so other markers and shapes are left alone. It reads
+ * the shared registry each time ATAK asks, so it always shows what the registry holds then.
  */
-public class DetailsProvider implements ExtraDetailsProvider, Registry.Listener {
+public class DetailsProvider implements ExtraDetailsProvider {
 
     // ATAK's details heading colour and font sizes (heading_yellow, draper_font, draper_title_font)
     private static final int HEADING = 0xFFDFB228;
@@ -41,38 +42,10 @@ public class DetailsProvider implements ExtraDetailsProvider, Registry.Listener 
 
     public void register() {
         ExtraDetailsManager.getInstance().addProvider(this);
-        registry.addListener(this);
     }
 
     public void unregister() {
-        registry.removeListener(this);
         ExtraDetailsManager.getInstance().removeProvider(this);
-    }
-
-    // Any registry change redraws the details page that is open, e.g. a node was assigned to
-    // the zone shown.
-    @Override
-    public void onNode(NodeDto node) {
-        redraw();
-    }
-
-    @Override
-    public void onWaypoint(WaypointDto waypoint) {
-        redraw();
-    }
-
-    @Override
-    public void onZone(ZoneDto zone) {
-        redraw();
-    }
-
-    @Override
-    public void onRemoved(String uid) {
-        redraw();
-    }
-
-    private void redraw() {
-        ExtraDetailsManager.getInstance().updateProvider(this);
     }
 
     @Override

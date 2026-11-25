@@ -428,9 +428,14 @@ list, and which nodes are assigned to each zone.
 
 ```
  landing pane ──select(node, on)──▶ ┌──────────┐ ◀──selectedNodes()── services (any thread)
-   tick boxes ◀──onNode(node)────── │ Registry │
+   tick boxes                       │ Registry │
                                     └──────────┘
 ```
+
+- **It tells nobody when it changes.** It's plain shared data, with no listeners. Whoever changes
+  it and has something on screen redraws that: the plugin's map listener files an item and then
+  calls `landing.refresh()`, and the pane's tick boxes write straight in. Everyone else reads it
+  when they need it (ATAK's details page asks `DetailsProvider`, which reads it then).
 
 - **Write and read through methods only.** The pane calls `registry.select(node, on)` from a
   tick box. A service calls `registry.selectedNodes()` when it needs the selection; the
@@ -450,8 +455,7 @@ list, and which nodes are assigned to each zone.
   - `selectedNodes()` returns a **copy** taken under the lock, so the caller can loop over it
     with no lock held while the user keeps ticking (looping over the live set while it changes
     throws `ConcurrentModificationException`);
-  - listeners are told **after** the lock is released, because calling unknown code while holding
-    a lock is how deadlocks happen.
+  - nothing else runs while the lock is held, so there's nothing to deadlock on.
 
 ## 2.7 Where nodes come from: CoT → marker → map listener → Registry
 

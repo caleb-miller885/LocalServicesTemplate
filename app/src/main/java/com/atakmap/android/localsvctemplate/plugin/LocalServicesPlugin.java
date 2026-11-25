@@ -97,10 +97,11 @@ public class LocalServicesPlugin implements IPlugin {
         MapItem item = event.getItem();
         if (item == null)
             return;
-        if (MapEvent.ITEM_REMOVED.equals(event.getType()))
-            registry.remove(item.getUID());
-        else
-            registry.onItem(item);
+        boolean ours = MapEvent.ITEM_REMOVED.equals(event.getType())
+                ? registry.remove(item.getUID())
+                : registry.onItem(item);
+        if (ours && this.landing != null)   // "this.": the field is declared below
+            this.landing.refresh();   // the registry tells nobody; whoever changes it redraws
     };
 
     private CheckBox localToggle;
@@ -214,8 +215,6 @@ public class LocalServicesPlugin implements IPlugin {
         for (String type : ITEM_EVENTS)
             mv.getMapEventDispatcher().removeMapEventListener(type, itemListener);
         detailsProvider.unregister();
-        if (landing != null)
-            landing.dispose();
         if (nodeGroup != null) {
             mv.getRootGroup().removeGroup(nodeGroup);
             nodeGroup = null;

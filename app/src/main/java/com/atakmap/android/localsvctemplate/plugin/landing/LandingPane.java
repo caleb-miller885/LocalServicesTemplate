@@ -19,6 +19,7 @@ import com.atakmap.coremap.conversions.AreaUtilities;
 import com.atakmap.coremap.maps.coords.GeoPoint;
 import com.atakmap.map.CameraController;
 
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -27,15 +28,16 @@ import java.util.Map;
  * The landing page: nodes, waypoints and zones, one list showing at a time, switched by the
  * segment strip or by swiping left/right.
  *
- * The registry is the source of truth and this class listens to it. When an item comes in, its
- * row is inflated if it's the first time, then bound. Each type has its own layout and its own
+ * The registry is the source of truth. The pane writes the user's ticks straight into it, and
+ * {@link #refresh} redraws from it: the plugin calls that when a map change puts something in the
+ * registry or takes it out. An item's row is inflated the first time, then bound. Each type has its own layout and its own
  * pair of methods (inflateNodeRow / bindNode, and the same for waypoints and zones). Rows are kept
  * by UID, so ticks and open checklists survive switching lists; {@link #switchView} just moves one
  * list's rows into the list container.
  *
  * Tapping a row pans the map to it. Call on the UI thread.
  */
-public class LandingPane implements Registry.Listener {
+public class LandingPane {
 
     private static final int NODES = 0, WAYPOINTS = 1, ZONES = 2;
     private static final int[] SEGMENT = { R.id.seg_nodes, R.id.seg_waypoints, R.id.seg_zones };
@@ -61,12 +63,10 @@ public class LandingPane implements Registry.Listener {
         this.root = root;
         list = root.findViewById(R.id.landing_list);
         // Every row is inflated from the same layout, so its widgets share ids (every node row's
-        // tick box is R.id.row_select). Android saves view state by id, so on a save/restore of the
-        // pane's hierarchy the last row's state is written to every row, and setChecked fires the
-        // listeners, which writes it into the registry too. The rows are rebuilt from the registry
-        // anyway, so leave the whole list out of view-state saving. Selections still survive closing
-        // and reopening the pane: the registry holds them, and every bind sets each tick box from
-        // the registry (listener off, setChecked, listener on).
+        // tick box is R.id.row_select). Android saves view state by id, so a save/restore of the
+        // pane's hierarchy would write the last row's tick into every row. The rows are bound from
+        // the registry anyway (which is why ticks survive closing the pane), so leave the whole
+        // list out of view-state saving.
         list.setSaveFromParentEnabled(false);
         empty = root.findViewById(R.id.landing_empty);
 
@@ -78,49 +78,37 @@ public class LandingPane implements Registry.Listener {
         scroll.setOnSwipeListener(direction ->
                 switchView(Math.max(NODES, Math.min(ZONES, showing + direction))));
 
-        // rows for what the registry already holds, then follow its changes
+        refresh();
+        switchView(showing);
+    }
+
+    /**
+     * Redraws everything from the registry: binds every item's row (inflating new ones) and drops
+     * the rows of items that have gone. Call it after the registry changes.
+     */
+    public void refresh() {
         for (NodeDto n : registry.nodes())
             bindNode(n);
         for (WaypointDto w : registry.waypoints())
             bindWaypoint(w);
         for (ZoneDto z : registry.zones())
-            bindZone(z);
-        registry.addListener(this);
-        switchView(showing);
-    }
-
-    public void dispose() {
-        registry.removeListener(this);
-    }
-
-    // ---- registry events --------------------------------------------------------------------------
-
-    @Override
-    public void onNode(NodeDto node) {
-        bindNode(node);
-        bindZones();   // every zone lists all the nodes
+            bindZone(z);   // after the nodes: every zone lists all of them
+        dropGone(nodeRows);
+        dropGone(waypointRows);
+        dropGone(zoneRows);
         updateCounts();
     }
 
-    @Override
-    public void onWaypoint(WaypointDto waypoint) {
-        bindWaypoint(waypoint);
-        updateCounts();
-    }
-
-    @Override
-    public void onZone(ZoneDto zone) {
-        bindZone(zone);
-        updateCounts();
-    }
-
-    @Override
-    public void onRemoved(String uid) {
-        list.removeView(nodeRows.remove(uid));       // removeView(null) does nothing
-        list.removeView(waypointRows.remove(uid));
-        list.removeView(zoneRows.remove(uid));
-        bindZones();   // if it was a node, it leaves every zone's checklist
-        updateCounts();
+    /** Removes the rows whose item is no longer in the registry. */
+    private void dropGone(Map<String, View> rows) {
+        Iterator<Map.Entry<String, View>> it = rows.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, View> e = it.next();
+            if (!registry.contains(e.getKey())) {
+                list.removeView(e.getValue());
+                it.remove();
+            }
+        }
     }
 
     // ---- nodes -----------------------------------------------------------------------------------
@@ -144,10 +132,10 @@ public class LandingPane implements Registry.Listener {
         setStatus(row, n.status, "OFFLINE".equals(n.status));
         row.setOnClickListener(v -> panTo(n.marker.getPoint()));
 
+        // a click listener, not a checked-change one: it fires on a tap only, never on setChecked
         CheckBox select = row.findViewById(R.id.row_select);
-        select.setOnCheckedChangeListener(null);   // so setChecked doesn't fire it
         select.setChecked(registry.isSelected(n));
-        select.setOnCheckedChangeListener((b, on) -> registry.select(n, on));
+        select.setOnClickListener(v -> registry.select(n, select.isChecked()));
     }
 
     // ---- waypoints -------------------------------------------------------------------------------
@@ -203,10 +191,7 @@ public class LandingPane implements Registry.Listener {
 
         boolean noGo = z.kind == ZoneDto.Kind.EXCLUSION;
         setText(row, R.id.row_title, z.shape.getTitle());
-        setText(row, R.id.row_detail, String.format(Locale.US, "%d of %d nodes  -  %s",
-                z.nodes.size(), registry.nodes().size(),
-                // ATAK's own area for the shape (m²), formatted in metric units
-                AreaUtilities.formatArea(Area.METRIC, z.shape.getArea(), Area.METER2)));
+        setZoneDetail(row, z);
         setStatus(row, noGo ? "NO-GO" : "AO", noGo);
         row.setOnClickListener(v -> panTo(z.shape.getCenter().get()));
 
@@ -216,17 +201,21 @@ public class LandingPane implements Registry.Listener {
             CheckBox cb = (CheckBox) PluginLayoutInflater.inflate(pluginContext,
                     R.layout.landing_check, null);
             cb.setText(n.callsign());
-            cb.setChecked(z.nodes.contains(n));   // before the listener, so it doesn't fire
-            // assigning rebinds this zone, which rebuilds the checklist: post it, so this tick box
-            // isn't removed in the middle of its own click
-            cb.setOnCheckedChangeListener((b, on) -> checks.post(() -> registry.assign(z, n, on)));
+            cb.setChecked(z.nodes.contains(n));
+            final View zoneRow = row;
+            cb.setOnClickListener(v -> {   // a tap only, as for the node tick box
+                registry.assign(z, n, cb.isChecked());
+                setZoneDetail(zoneRow, z);   // the "n of m nodes" count
+            });
             checks.addView(cb);
         }
     }
 
-    private void bindZones() {
-        for (ZoneDto z : registry.zones())
-            bindZone(z);
+    private void setZoneDetail(View row, ZoneDto z) {
+        setText(row, R.id.row_detail, String.format(Locale.US, "%d of %d nodes  -  %s",
+                z.nodes.size(), registry.nodes().size(),
+                // ATAK's own area for the shape (m²), formatted in metric units
+                AreaUtilities.formatArea(Area.METRIC, z.shape.getArea(), Area.METER2)));
     }
 
     // ---- the list container -------------------------------------------------------------------------
