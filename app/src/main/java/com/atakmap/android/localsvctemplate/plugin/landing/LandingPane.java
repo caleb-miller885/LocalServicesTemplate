@@ -146,7 +146,7 @@ public class LandingPane implements Registry.Listener {
 
         CheckBox select = row.findViewById(R.id.row_select);
         select.setOnCheckedChangeListener(null);   // so setChecked doesn't fire it
-        select.setChecked(n.selected);
+        select.setChecked(registry.isSelected(n));
         select.setOnCheckedChangeListener((b, on) -> registry.select(n, on));
     }
 

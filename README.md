@@ -419,6 +419,89 @@ A refused connection fails with `PERMISSION_DENIED`.
   `CalcService` keeps no shared state, so it's safe as it is; a service that stores things
   between calls needs thread-safe collections (`ConcurrentHashMap`) or locking.
 
+## 2.6 Shared data: the Registry
+
+The landing pane, the zone tools and any service that needs plugin-wide data share **one**
+`Registry` object (`model/Registry.java`). The plugin creates it and passes the same instance to
+each part. It's the source of truth: nodes, waypoints, zones, which nodes are ticked in the node
+list, and which nodes are assigned to each zone.
+
+```
+ landing pane ──select(node, on)──▶ ┌──────────┐ ◀──selectedNodes()── services (any thread)
+   tick boxes ◀──onNode(node)────── │ Registry │
+                                    └──────────┘
+```
+
+- **Write and read through methods only.** The pane calls `registry.select(node, on)` from a
+  tick box. A service calls `registry.selectedNodes()` when it needs the selection; the
+  registry itself uses it to give a newly drawn AO or exclusion zone the ticked nodes. Nothing touches the sets or maps inside it.
+  The rules stay in one place, and adding something (saving the selection, telling someone it
+  changed) changes one method, not every caller.
+- **The pane doesn't store anything.** Each tick box is set from `registry.isSelected(node)`
+  whenever its row is built. Closing and reopening the pane loses nothing, and Android's view
+  state isn't needed (the list opts out of it; see the comment in `LandingPane`).
+- **Threads.** Map events, tick boxes and gRPC callbacks all run on the UI thread, so the
+  registry's maps need no locking. The selection is the exception, because a background worker
+  is the likeliest thing to ask "which nodes?". `isSelected` and `selectedNodes` are safe from
+  any thread:
+  - every access to the selected set is inside `synchronized (selected) { … }`. Only one thread
+    at a time can be inside a block locked on the same object, so nobody reads the set while it's
+    being changed. Every access needs the lock; a single unlocked read defeats it;
+  - `selectedNodes()` returns a **copy** taken under the lock, so the caller can loop over it
+    with no lock held while the user keeps ticking (looping over the live set while it changes
+    throws `ConcurrentModificationException`);
+  - listeners are told **after** the lock is released, because calling unknown code while holding
+    a lock is how deadlocks happen.
+
+## 2.7 Where nodes come from: CoT → marker → map listener → Registry
+
+A real plugin gets nodes from several places: your own device (the self marker, with equipment
+details you set on it), PLI from other users running the plugin, and nodes the user places with
+a marker tool. Make all of them go the same way, and let **only the map listener** put nodes in
+the Registry:
+
+```
+ incoming CoT (other users' PLI) ─┐
+ self: send equipment internally ─┼─▶ CoT handler ──▶ marker with the node tag + metadata
+ user places a node (tool)  ──────┘   (keys on the                        │
+                                       plugin's detail)                   ▼
+                     ITEM_ADDED / ITEM_REFRESH / ITEM_REMOVED ──▶ map listener ──▶ Registry
+                                                                                       │
+                                                 landing pane, zone tools, services ◀──┘
+```
+
+- **The CoT handler only writes markers.** It turns the plugin's CoT detail into metadata on
+  the marker (`NodeDto.KEY_IS_NODE`, `KEY_PROFILE`, `KEY_STATUS`, equipment…). It never calls the
+  Registry, not even to "just update a field": as soon as it does, two places write nodes.
+- **The map listener is the one entry point** (`itemListener` in `LocalServicesPlugin`). Every
+  path ends as a tagged marker, so one listener covers them all. In this template, the demo nodes
+  (`addSampleNodes`) stand in for the CoT handler: they tag a marker and add it, and that's all.
+
+Why the map side and not CoT ingest:
+
+- **Removals only show up there.** The user deletes a marker, ATAK's stale cleanup drops it, the
+  plugin clears its group on unload: each fires `ITEM_REMOVED`, and none of them is a CoT message.
+  A Registry fed from CoT ingest never loses nodes, and the list fills with ghosts.
+- **The Registry always matches the map.** It holds a node exactly when there's a marker for it,
+  so every node has a real marker, UID and position.
+- **Threads.** CoT handlers run on a background thread; map events arrive on the UI thread.
+  Feeding the Registry only from map events keeps it single-threaded (section 2.6).
+
+Things to watch:
+
+1. **Markers that exist before the listener does.** The self marker and markers restored from
+   the last session can be added before the plugin registers its listener, so their
+   `ITEM_ADDED` is missed. Right after registering, sweep the map once
+   (`deepFindItems(key, "true")` in `onStart`), as `LocalServicesPlugin` does.
+2. **Setting metadata directly doesn't fire an event.** A marker updated by a CoT message is
+   refreshed by ATAK, so `ITEM_REFRESH` fires. Code that calls `setMetaString` on a marker itself
+   (e.g. setting equipment on the self marker without going through CoT) must then call
+   `item.refresh(mapView.getMapEventDispatcher(), null, getClass())`, or the Registry won't
+   notice. The zone tools do exactly this after tagging a shape.
+3. **Read node details from the marker on every refresh.** `Registry.onItem` calls
+   `NodeDto.update()`, which re-reads profile and status from the marker's metadata. Add new
+   fields the same way: tag the marker, read the tag in `update()`.
+
 # Part 3: Following one call end to end
 
 Here is what happens when you press **1. Range/bearing** with "Run services on device" ticked.

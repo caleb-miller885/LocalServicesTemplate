@@ -87,6 +87,10 @@ public class LocalServicesPlugin implements IPlugin {
     // (NodeDto.KEY_IS_NODE, WaypointDto.KEY_IS_WAYPOINT, the zone tools' keys); anything else is
     // ignored. The zone tools tag a shape and then refresh it, so ITEM_REFRESH is what files a new
     // zone; a node feed that changes a marker's status refreshes it the same way.
+    // This is the only thing that adds or removes Registry entries. Nodes from CoT (PLI, the self
+    // marker, user-placed nodes) arrive here as tagged markers; a CoT handler sets the tags and
+    // never calls the Registry. Only map events see removals (user delete, stale cleanup), and they
+    // arrive on the UI thread, which keeps the Registry single-threaded. (README 2.7)
     private static final String[] ITEM_EVENTS = {
             MapEvent.ITEM_ADDED, MapEvent.ITEM_REFRESH, MapEvent.ITEM_REMOVED };
     private final MapEventDispatcher.MapEventDispatchListener itemListener = event -> {
@@ -173,7 +177,8 @@ public class LocalServicesPlugin implements IPlugin {
         for (String type : ITEM_EVENTS)
             mv.getMapEventDispatcher().addMapEventListener(type, itemListener);
 
-        // nodes, waypoints and zones already on the map (e.g. zones saved from an earlier session)
+        // nodes, waypoints and zones already on the map (e.g. zones saved from an earlier session,
+        // or the self marker): they were added before the listener, so it missed their ITEM_ADDED
         for (String key : new String[] { NodeDto.KEY_IS_NODE, WaypointDto.KEY_IS_WAYPOINT,
                 ExclusionZoneTool.KEY_IS_EXCLUSION, AoZoneTool.KEY_IS_AO })
             for (MapItem item : mv.getRootGroup().deepFindItems(key, "true"))

@@ -10,6 +10,11 @@ import com.atakmap.android.maps.Marker;
  * flags). Whatever puts nodes on the map (the
  * node feed) sets that flag, plus {@link #KEY_PROFILE} and {@link #KEY_STATUS}, before adding the
  * marker to a map group; the plugin's map listener then picks it up.
+ *
+ * Changing a known node's details: update the marker's metadata, never this object. If the change
+ * didn't come in as CoT (which ATAK refreshes for you), call
+ * {@code marker.refresh(mapView.getMapEventDispatcher(), null, getClass())}; ITEM_REFRESH then
+ * reaches the Registry, which calls {@link #update()}. See README 2.7.
  */
 public class NodeDto {
 
@@ -20,8 +25,6 @@ public class NodeDto {
     public final Marker marker;
     public String profile;
     public String status;
-    /** Ticked in the node list: every area drawn while it's ticked gets this node. */
-    public boolean selected;
 
     public NodeDto(Marker marker) {
         this.marker = marker;
