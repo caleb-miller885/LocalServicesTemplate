@@ -2,9 +2,9 @@
 package com.atakmap.android.localsvctemplate.plugin;
 
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.preference.PreferenceManager;
 import android.view.View;
-import android.widget.CheckBox;
-import android.widget.EditText;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
@@ -26,6 +26,7 @@ import com.atakmap.android.maps.MapGroup;
 import com.atakmap.android.maps.MapItem;
 import com.atakmap.android.maps.MapView;
 import com.atakmap.android.maps.Marker;
+import com.atakmap.app.preferences.ToolsPreferenceFragment;
 import com.atakmap.coremap.maps.coords.GeoBounds;
 import com.atakmap.coremap.maps.coords.GeoPoint;
 import com.example.calc.proto.CalcGrpc;
@@ -104,8 +105,6 @@ public class LocalServicesPlugin implements IPlugin {
             this.landing.refresh();   // the registry tells nobody; whoever changes it redraws
     };
 
-    private CheckBox localToggle;
-    private EditText remoteAddress;
     private TextView output;
     private ProgressBar progressBar;
     private LandingPane landing;
@@ -196,10 +195,18 @@ public class LocalServicesPlugin implements IPlugin {
 
         uiService.addToolbarItem(toolbarItem);
         uiService.addToolbarItem(zonesToolbarItem);
+
+        // the plugin's settings under ATAK's Settings > Tool Preferences
+        ToolsPreferenceFragment.register(new ToolsPreferenceFragment.ToolPreference(
+                pluginContext.getString(R.string.app_name),
+                pluginContext.getString(R.string.pref_tool_summary),
+                LocalServicesPreferenceFragment.KEY, pluginContext.getDrawable(R.drawable.ic_launcher),
+                new LocalServicesPreferenceFragment(pluginContext, this::calc)));
     }
 
     @Override
     public void onStop() {
+        ToolsPreferenceFragment.unregister(LocalServicesPreferenceFragment.KEY);
         // Closes the connection. For the local services this also lets Android stop the :svc
         // process.
         cancelRunning();
@@ -268,8 +275,6 @@ public class LocalServicesPlugin implements IPlugin {
         view.findViewById(R.id.btn_draw_zones).setOnClickListener(v -> ZoneToolbar.open());
         addSampleNodes();   // the map listener files them, which updates the landing pane
 
-        localToggle = view.findViewById(R.id.local_toggle);
-        remoteAddress = view.findViewById(R.id.remote_address);
         output = view.findViewById(R.id.output);
         progressBar = view.findViewById(R.id.progress);
 
@@ -373,7 +378,12 @@ public class LocalServicesPlugin implements IPlugin {
      * the address changes, and one channel carries every service on that server.
      */
     private ManagedChannel channel() {
-        String address = localToggle.isChecked() ? "local" : remoteAddress.getText().toString().trim();
+        // from the plugin's settings (LocalServicesPreferenceFragment), read on every call
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(
+                MapView.getMapView().getContext());
+        String address = prefs.getBoolean(LocalServicesPreferenceFragment.LOCAL, true) ? "local"
+                : prefs.getString(LocalServicesPreferenceFragment.REMOTE,
+                        pluginContext.getString(R.string.remote_address_default)).trim();
         if (!address.equals(channelAddress)) {
             cancelRunning();
             if (channel != null)
@@ -442,6 +452,8 @@ public class LocalServicesPlugin implements IPlugin {
         Random random = new Random();
         OptimiseRouteRequest.Builder request = OptimiseRouteRequest.newBuilder()
                 .setSimulateMs(100);   // demo only: makes the ~20 progress steps take ~2 s
+        // the algorithm and its settings chosen in the plugin's settings
+        LocalServicesPreferenceFragment.applyTo(MapView.getMapView().getContext(), request);
         for (int i = 0; i < 30; i++)
             request.addPoints(LatLon.newBuilder()
                     .setLat(centre.getLatitude() + (random.nextDouble() - 0.5) * 0.09)

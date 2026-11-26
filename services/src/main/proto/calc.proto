@@ -20,6 +20,11 @@ service Calc {
   //    ends the call. No job id, no polling. To cancel, the client cancels the call.
   rpc OptimiseRoute (OptimiseRouteRequest) returns (stream OptimiseRouteUpdate);
 
+  // The optimisation algorithms the server offers, each with its settings. The plugin draws its
+  // preference screen from this, then sends the chosen algorithm and its values in
+  // OptimiseRouteRequest.
+  rpc ListAlgorithms (ListAlgorithmsRequest) returns (ListAlgorithmsResult);
+
   // 3. REST: POST /render -> job id, poll until done, then GET the image bytes (several MB).
   //    gRPC: as 2; the result carries the image file as bytes. It can be over gRPC's 4 MB
   //    default message limit, so the client raises its limit (GrpcChannels.MAX_MESSAGE_BYTES).
@@ -65,6 +70,8 @@ message OptimiseRouteRequest {
   repeated LatLon points = 1;   // 2..500 points; the first is the start and stays first
   int32 iterations = 2;         // 0 = default (20000)
   int32 simulate_ms = 3;        // DEMO ONLY: extra time per progress step, so progress is visible
+  string algorithm = 4;         // an Algorithm.id from ListAlgorithms; "" = the first one
+  map<string, string> parameters = 5;   // Parameter.key -> value as text; missing = its default
 }
 
 message OptimiseRouteResult {
@@ -79,6 +86,37 @@ message OptimiseRouteUpdate {
     Progress progress = 1;
     OptimiseRouteResult result = 2;
   }
+}
+
+// ---- the algorithms behind 2, and their settings ------------------------------------------
+
+message ListAlgorithmsRequest {}
+
+message ListAlgorithmsResult {
+  repeated Algorithm algorithms = 1;
+}
+
+message Algorithm {
+  string id = 1;                // sent back in OptimiseRouteRequest.algorithm
+  string name = 2;              // shown to the user
+  string description = 3;
+  repeated Parameter parameters = 4;
+}
+
+// One setting of an algorithm. Values travel as text, as preferences store them.
+message Parameter {
+  enum Type {
+    INT = 0;
+    DOUBLE = 1;
+    BOOL = 2;                   // "true" / "false"
+    CHOICE = 3;                 // one of choices
+  }
+  string key = 1;               // the key in OptimiseRouteRequest.parameters
+  string name = 2;
+  string description = 3;
+  Type type = 4;
+  string default_value = 5;
+  repeated string choices = 6;  // CHOICE only
 }
 
 // ---- 3. heatmap image (long, large binary result) ------------------------------------------

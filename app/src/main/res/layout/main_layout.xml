@@ -88,26 +88,6 @@
                 android:layout_height="wrap_content"
                 android:text="@string/app_name" />
 
-            <CheckBox
-                android:id="@+id/local_toggle"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:checked="true"
-                android:text="@string/run_on_device" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/remote_address_label" />
-
-            <EditText
-                android:id="@+id/remote_address"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:hint="@string/remote_address_hint"
-                android:importantForAutofill="no"
-                android:inputType="textUri"
-                android:text="@string/remote_address_default" />
 
             <!-- Calculation examples: one button per shape of the old REST API (calc.proto) -->
             <TextView

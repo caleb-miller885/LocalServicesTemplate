@@ -5,13 +5,17 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.example.calc.proto.Algorithm;
 import com.example.calc.proto.CalcGrpc;
 import com.example.calc.proto.GeoBounds;
 import com.example.calc.proto.HeatmapImage;
 import com.example.calc.proto.LatLon;
+import com.example.calc.proto.ListAlgorithmsRequest;
+import com.example.calc.proto.ListAlgorithmsResult;
 import com.example.calc.proto.OptimiseRouteRequest;
 import com.example.calc.proto.OptimiseRouteResult;
 import com.example.calc.proto.OptimiseRouteUpdate;
+import com.example.calc.proto.Parameter;
 import com.example.calc.proto.RangeBearingRequest;
 import com.example.calc.proto.RangeBearingResult;
 import com.example.calc.proto.RenderHeatmapRequest;
@@ -118,6 +122,61 @@ public class CalcServiceTest {
         int[] all = new int[40];
         Arrays.setAll(all, i -> i);
         assertArrayEquals(all, sorted);                                  // every point exactly once
+    }
+
+    @Test
+    public void listAlgorithmsDescribesEachAlgorithmsSettings() {
+        ListAlgorithmsResult r = calc.listAlgorithms(ListAlgorithmsRequest.getDefaultInstance());
+        assertEquals(2, r.getAlgorithmsCount());
+        Algorithm anneal = r.getAlgorithms(1);
+        assertEquals("anneal", anneal.getId());
+        Parameter move = anneal.getParametersList().stream()
+                .filter(p -> p.getKey().equals("move")).findFirst().get();
+        assertEquals(Parameter.Type.CHOICE, move.getType());
+        assertEquals(Arrays.asList("reverse", "swap"), move.getChoicesList());
+    }
+
+    @Test
+    public void annealWithEveryParameterGivesAValidShorterRoute() {
+        Random random = new Random(7);
+        OptimiseRouteRequest.Builder request = OptimiseRouteRequest.newBuilder()
+                .setAlgorithm("anneal")
+                .putParameters("iterations", "30000")
+                .putParameters("start_temperature_m", "200")
+                .putParameters("move", "swap")
+                .putParameters("keep_best", "true")
+                .putParameters("seed", "3");
+        for (int i = 0; i < 40; i++)
+            request.addPoints(at(-35 + random.nextDouble() * 0.1, 138.5 + random.nextDouble() * 0.1));
+
+        OptimiseRouteResult result = null;
+        Iterator<OptimiseRouteUpdate> updates = calc.optimiseRoute(request.build());
+        while (updates.hasNext()) {
+            OptimiseRouteUpdate u = updates.next();
+            if (u.hasResult()) result = u.getResult();
+        }
+        assertTrue(result != null);
+        assertTrue(result.getLengthM() < result.getInitialLengthM());
+        assertEquals(0, (int) result.getOrder(0));
+        int[] sorted = result.getOrderList().stream().mapToInt(Integer::intValue).sorted().toArray();
+        int[] all = new int[40];
+        Arrays.setAll(all, i -> i);
+        assertArrayEquals(all, sorted);
+    }
+
+    @Test
+    public void optimiseRejectsABadParameterOrAlgorithm() {
+        for (OptimiseRouteRequest.Builder b : Arrays.asList(
+                OptimiseRouteRequest.newBuilder().putParameters("iterations", "lots"),
+                OptimiseRouteRequest.newBuilder().setAlgorithm("anneal").putParameters("move", "jump"),
+                OptimiseRouteRequest.newBuilder().setAlgorithm("genetic"))) {
+            try {
+                calc.optimiseRoute(b.addPoints(at(0, 0)).addPoints(at(0, 1)).build()).hasNext();
+                fail("expected INVALID_ARGUMENT");
+            } catch (StatusRuntimeException e) {
+                assertEquals(Status.Code.INVALID_ARGUMENT, e.getStatus().getCode());
+            }
+        }
     }
 
     @Test

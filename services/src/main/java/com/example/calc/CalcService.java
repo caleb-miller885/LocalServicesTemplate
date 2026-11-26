@@ -1,12 +1,16 @@
 package com.example.calc;
 
+import com.example.calc.proto.Algorithm;
 import com.example.calc.proto.CalcGrpc;
 import com.example.calc.proto.GeoBounds;
 import com.example.calc.proto.HeatmapImage;
 import com.example.calc.proto.LatLon;
+import com.example.calc.proto.ListAlgorithmsRequest;
+import com.example.calc.proto.ListAlgorithmsResult;
 import com.example.calc.proto.OptimiseRouteRequest;
 import com.example.calc.proto.OptimiseRouteResult;
 import com.example.calc.proto.OptimiseRouteUpdate;
+import com.example.calc.proto.Parameter;
 import com.example.calc.proto.Progress;
 import com.example.calc.proto.RangeBearingRequest;
 import com.example.calc.proto.RangeBearingResult;
@@ -60,13 +64,68 @@ public class CalcService extends CalcGrpc.CalcImplBase {
 
     // ---- 2. a long calculation with a small result: progress, then the result ----------------
 
+    /** What {@link #listAlgorithms} offers. Each parameter's default is what a missing value means. */
+    static final ListAlgorithmsResult ALGORITHMS = ListAlgorithmsResult.newBuilder()
+            .addAlgorithms(Algorithm.newBuilder()
+                    .setId("two_opt").setName("Random 2-opt")
+                    .setDescription("Keeps any change that makes the route shorter. Fast.")
+                    .addParameters(param("iterations", "Iterations", "How many changes to try",
+                            Parameter.Type.INT, "20000"))
+                    .addParameters(param("seed", "Seed", "Same seed, same route",
+                            Parameter.Type.INT, "1")))
+            .addAlgorithms(Algorithm.newBuilder()
+                    .setId("anneal").setName("Simulated annealing")
+                    .setDescription("Sometimes keeps a worse change early on, to escape a poor route.")
+                    .addParameters(param("iterations", "Iterations", "How many changes to try",
+                            Parameter.Type.INT, "20000"))
+                    .addParameters(param("start_temperature_m", "Start temperature (m)",
+                            "How much longer a change may make the route at the start",
+                            Parameter.Type.DOUBLE, "500"))
+                    .addParameters(param("move", "Move", "How a change rearranges the route",
+                            Parameter.Type.CHOICE, "reverse").addChoices("reverse").addChoices("swap"))
+                    .addParameters(param("keep_best", "Keep best",
+                            "Return the shortest route seen, not the last one",
+                            Parameter.Type.BOOL, "true"))
+                    .addParameters(param("seed", "Seed", "Same seed, same route",
+                            Parameter.Type.INT, "1")))
+            .build();
+
+    @Override
+    public void listAlgorithms(ListAlgorithmsRequest request, StreamObserver<ListAlgorithmsResult> reply) {
+        reply.onNext(ALGORITHMS);
+        reply.onCompleted();
+    }
+
     @Override
     public void optimiseRoute(OptimiseRouteRequest request, StreamObserver<OptimiseRouteUpdate> reply) {
         ServerCallStreamObserver<OptimiseRouteUpdate> out = (ServerCallStreamObserver<OptimiseRouteUpdate>) reply;
         int n = request.getPointsCount();
-        int iterations = request.getIterations() == 0 ? 20_000 : request.getIterations();
-        String bad = n < 2 || n > MAX_POINTS ? "need 2.." + MAX_POINTS + " points, got " + n
+        String alg = request.getAlgorithm().isEmpty() ? "two_opt" : request.getAlgorithm();
+        boolean anneal = alg.equals("anneal");
+        int iterations, seed;
+        double startTemperature;
+        boolean swap, keepBest;
+        String bad = null;
+        try {
+            if (!anneal && !alg.equals("two_opt"))
+                throw new IllegalArgumentException("unknown algorithm " + alg);
+            // the old iterations field still works when no parameter is given
+            int oldField = request.getIterations() == 0 ? 20_000 : request.getIterations();
+            iterations = Integer.parseInt(value(request, "iterations", String.valueOf(oldField)));
+            seed = Integer.parseInt(value(request, "seed", "1"));
+            startTemperature = Double.parseDouble(value(request, "start_temperature_m", "500"));
+            String move = value(request, "move", "reverse");
+            if (!move.equals("reverse") && !move.equals("swap"))
+                throw new IllegalArgumentException("move must be reverse or swap");
+            swap = anneal && move.equals("swap");
+            keepBest = Boolean.parseBoolean(value(request, "keep_best", "true"));
+        } catch (IllegalArgumentException e) {   // NumberFormatException is one
+            out.onError(Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asRuntimeException());
+            return;
+        }
+        bad = n < 2 || n > MAX_POINTS ? "need 2.." + MAX_POINTS + " points, got " + n
                 : iterations < 0 || iterations > 1_000_000 ? "iterations must be 0..1000000"
+                : startTemperature < 0 ? "start_temperature_m must be >= 0"
                 : null;
         for (int i = 0; bad == null && i < n; i++)
             bad = invalid(request.getPoints(i));
@@ -83,38 +142,73 @@ public class CalcService extends CalcGrpc.CalcImplBase {
         for (int i = 0; i < n; i++)
             order[i] = i;
         double initial = length(order, d);
+        double current = initial;
+        int[] best = order.clone();
+        double bestLength = initial;
 
-        // Random 2-opt: reverse a stretch of the route whenever that makes it shorter. The start
+        // Each step picks a stretch i..j of the route and tries a move on it: reverse it (2-opt)
+        // or swap its two ends. 2-opt keeps only moves that shorten the route; annealing also
+        // keeps a longer one with a chance that falls as the temperature drops to 0. The start
         // point (index 0) stays first; the route doesn't return to it.
-        Random random = new Random(1);
+        Random random = new Random(seed);
         int perStep = Math.max(1, iterations / PROGRESS_STEPS);
         for (int it = 0; it < iterations; it++) {
             if (n >= 3) {
                 int i = 1 + random.nextInt(n - 1), j = 1 + random.nextInt(n - 1);
                 if (i > j) { int t = i; i = j; j = t; }
                 if (i < j) {
-                    int a = order[i - 1], b = order[i], c = order[j];
-                    double delta = d[a][c] - d[a][b];
-                    if (j + 1 < n) delta += d[b][order[j + 1]] - d[c][order[j + 1]];
-                    if (delta < -1e-9) reverse(order, i, j);
+                    double delta;
+                    if (swap) {
+                        swap(order, i, j);
+                        delta = length(order, d) - current;
+                        swap(order, i, j);
+                    } else {
+                        int a = order[i - 1], b = order[i], c = order[j];
+                        delta = d[a][c] - d[a][b];
+                        if (j + 1 < n) delta += d[b][order[j + 1]] - d[c][order[j + 1]];
+                    }
+                    double temperature = startTemperature * (1 - it / (double) iterations);
+                    boolean keep = delta < -1e-9 || (anneal && temperature > 0
+                            && random.nextDouble() < Math.exp(-delta / temperature));
+                    if (keep) {
+                        if (swap) swap(order, i, j); else reverse(order, i, j);
+                        current += delta;
+                        if (current < bestLength) {
+                            bestLength = current;
+                            best = order.clone();
+                        }
+                    }
                 }
             }
             if ((it + 1) % perStep == 0) {
                 if (out.isCancelled() || !pause(request.getSimulateMs())) return;   // client gave up: stop
                 out.onNext(OptimiseRouteUpdate.newBuilder()
                         .setProgress(progress((it + 1) / (double) iterations,
-                                String.format("%.0f m", length(order, d))))
+                                String.format("%.0f m", current)))
                         .build());
             }
         }
 
-        OptimiseRouteResult.Builder result = OptimiseRouteResult.newBuilder()
-                .setLengthM(length(order, d))
+        int[] result = anneal && keepBest ? best : order;   // 2-opt's last route is its best
+        OptimiseRouteResult.Builder r = OptimiseRouteResult.newBuilder()
+                .setLengthM(length(result, d))
                 .setInitialLengthM(initial);
-        for (int i : order)
-            result.addOrder(i);
-        out.onNext(OptimiseRouteUpdate.newBuilder().setResult(result).build());
+        for (int i : result)
+            r.addOrder(i);
+        out.onNext(OptimiseRouteUpdate.newBuilder().setResult(r).build());
         out.onCompleted();
+    }
+
+    private static Parameter.Builder param(String key, String name, String description,
+            Parameter.Type type, String defaultValue) {
+        return Parameter.newBuilder().setKey(key).setName(name).setDescription(description)
+                .setType(type).setDefaultValue(defaultValue);
+    }
+
+    /** A parameter's value as text, or the default if the request doesn't have it (or it's blank). */
+    private static String value(OptimiseRouteRequest request, String key, String defaultValue) {
+        String v = request.getParametersOrDefault(key, "").trim();
+        return v.isEmpty() ? defaultValue : v;
     }
 
     // ---- 3. a long calculation with a large binary result: progress, then the image ----------
@@ -218,6 +312,12 @@ public class CalcService extends CalcGrpc.CalcImplBase {
         for (int i = 1; i < order.length; i++)
             total += d[order[i - 1]][order[i]];
         return total;
+    }
+
+    private static void swap(int[] a, int i, int j) {
+        int t = a[i];
+        a[i] = a[j];
+        a[j] = t;
     }
 
     private static void reverse(int[] a, int i, int j) {

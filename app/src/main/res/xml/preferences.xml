@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The plugin's settings, under ATAK's Settings > Tool Preferences. The endpoint is fixed, so it's
+     here; the algorithm settings come from the service, so LocalServicesPreferenceFragment adds
+     them to the "localsvc_algorithms" category when the screen opens. -->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <PreferenceCategory android:title="@string/pref_services">
+
+        <com.atakmap.android.gui.PanCheckBoxPreference
+            android:key="localsvc_local"
+            android:defaultValue="true"
+            android:title="@string/run_on_device"
+            android:summary="@string/pref_local_summary" />
+
+        <com.atakmap.android.gui.PanEditTextPreference
+            android:key="localsvc_remote"
+            android:defaultValue="@string/remote_address_default"
+            android:dependency="localsvc_local"
+            android:disableDependentsState="true"
+            android:inputType="textUri"
+            android:dialogTitle="@string/remote_address_label"
+            android:title="@string/remote_address_label"
+            android:summary="@string/remote_address_hint" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="localsvc_algorithms"
+        android:title="@string/pref_algorithms" />
+</PreferenceScreen>
