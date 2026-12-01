@@ -7,18 +7,30 @@
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:description="@string/app_desc"
-        android:theme="@style/AppTheme" >
+        android:theme="@style/ATAKPluginTheme" >
         <meta-data android:name="plugin-api" android:value="${atakApiVersion}"/>
         <meta-data android:name="app_desc" android:value="@string/app_desc"/>
 
 
-       <!-- The on-device gRPC services (localsvc/LocalServiceHost). Runs outside ATAK - it belongs
-            to this plugin's package, not ATAK's; ":svc" only names the process for ps/logcat/debugger.
-            exported=true is required because ATAK (a different app) is the one that connects;
-            its security policy (AllowPackages) only lets ATAK and this plugin in. -->
+       <!-- The on-device gRPC services are NOT here: they run in their own app
+            (services-app/, package com.example.localservices). See GrpcChannels.local. -->
+
+       <!-- The TAK terrain service (terrain/TerrainService): the Elevation gRPC service, backed by
+            ATAK's elevation data, for the local services app (and the plugin) to call. Its own
+            process, ":terrain", like the equipment manager. exported=true because other apps bind
+            to it (ATAK's process, the services app); its security policy only lets those in. -->
        <service
-           android:name=".localsvc.LocalServiceHost"
-           android:process=":svc"
+           android:name=".terrain.TerrainService"
+           android:process=":terrain"
+           android:exported="true" />
+
+       <!-- The equipment manager (equipment/EquipmentManagerService): radio status and config, over
+            AIDL. Its own process, ":equipment", so if the radio code crashes it takes down only
+            itself, never ATAK; Android starts it again on the next bind. exported=true because
+            ATAK's process binds to it; it only answers ATAK and this plugin (see the service). -->
+       <service
+           android:name=".equipment.EquipmentManagerService"
+           android:process=":equipment"
            android:exported="true" />
 
        <!-- This fictitious activity entry allow for ATAK 4.6.0.2 and newer to perform 

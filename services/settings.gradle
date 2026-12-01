@@ -1,8 +1,15 @@
-// The services are their own Gradle build, standing in for the services team's repo. They
-// generate the gRPC lite code and publish it, with the service classes, as one versioned
-// library (com.example:calc-services). The plugin depends on that library. See README.md.
+// The services are their own Gradle build, standing in for the services team's repo. Two
+// libraries, versioned together:
+//
+//   calc-proto     the contract: the .proto files and the gRPC lite code generated from them.
+//                  The PLUGIN depends on this only - it needs the stubs, not the implementations.
+//   calc-services  the service implementations (plain Java). The SERVICES APP (../services-app)
+//                  runs these; the PC tests run them too.
 //
 //   ../gradlew -p services test publishToMavenLocal
+//
+// The project names match the published artifactIds, so a build that does
+// includeBuild('../services') gets these projects in place of the published libraries.
 pluginManagement {
     repositories {
         gradlePluginPortal()
@@ -15,4 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = 'calc-services'
+rootProject.name = 'services'
+include 'calc-proto', 'calc-services'

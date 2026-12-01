@@ -20,33 +20,29 @@
     <string name="calc_examples">Calculation examples</string>
     <string name="range_bearing">1. Range/bearing: self to map centre (request, answer)</string>
     <string name="optimise_route">2. Optimise route (progress, then result)</string>
-    <string name="coverage_dialog">Coverage dialog (all nodes)</string>
     <string name="render_heatmap">3. Coverage map around map centre (progress, then the image on the map)</string>
+    <string name="line_of_sight">4. Line of sight, self to map centre (TAK terrain service, ATAK elevation data)</string>
     <string name="cancel">Cancel calculation</string>
 
-    <!-- Toolbar (icon descriptions, shown on long-press) -->
-    <string name="tab_picture">Picture</string>
-    <string name="tab_services">Services</string>
-    <string name="tab_layers">Layers</string>
-    <string name="tab_alerts">Alerts</string>
-    <string name="tab_log">Log</string>
-    <string name="tab_settings">Settings</string>
-    <string name="placeholder_page">%1$s\n\nNothing here yet - add this page in LocalServicesPlugin.bindToolbar()</string>
+    <!-- Action icons along the top (descriptions, shown on long-press) -->
+    <string name="action_zones">Draw zones</string>
+    <string name="action_coverage">Coverage for the ticked nodes</string>
+    <string name="action_examples">Calculation examples</string>
+    <string name="action_settings">Settings</string>
+    <string name="node_settings">Equipment settings</string>
 
     <!-- Landing pane segments -->
     <string name="seg_nodes">NODES</string>
     <string name="seg_waypoints">WAYPOINTS</string>
     <string name="seg_zones">ZONES</string>
-    <string name="caption_nodes">Tick to assign to the next area  \u00b7  tap to pan  \u00b7  swipe for more</string>
+    <string name="caption_nodes">Tick for coverage and the next area  \u00b7  \u2699 equipment  \u00b7  tap to pan</string>
     <string name="caption_waypoints">Tap to pan</string>
     <string name="caption_zones">Open a zone to assign nodes  \u00b7  tap to pan</string>
     <string name="empty_nodes">No nodes reporting yet</string>
-    <string name="empty_waypoints">No optimised route yet\nRun Optimise route on the Services page</string>
-    <string name="empty_zones">No zones drawn yet\nTap Draw zones below</string>
+    <string name="empty_waypoints">No optimised route yet\nRun Optimise route from the examples icon</string>
+    <string name="empty_zones">No zones drawn yet\nTap the zones icon at the top</string>
 
     <!-- Zone toolbar -->
-    <string name="zone_toolbar">Zones</string>
-    <string name="draw_zones">Draw zones</string>
     <string name="zone_exclusion">Draw exclusion zone</string>
     <string name="zone_ops">Draw area of operations</string>
     <string name="zone_undo">Undo</string>

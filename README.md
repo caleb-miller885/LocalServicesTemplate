@@ -8,8 +8,9 @@ itself** as well as on a remote server. The plugin code that calls a service is 
 way; only the *connection* changes.
 
 - **Remote:** the plugin talks to the service over the network, as it would to any server.
-- **On device:** the same service code runs in a background part of this plugin's APK, and
-  the plugin talks to it without touching the network.
+- **On device:** the same service code runs in a separate app on the phone (the *local
+  services app*), and the plugin talks to it over Android Binder, without touching the network.
+  Services that need ground elevation get it from ATAK through the plugin (2.6).
 
 The service in this template, "Calc", is a small stand-in so the whole path can be built,
 tested and demonstrated. It has one example of each kind of endpoint the old REST calculation API
@@ -33,11 +34,13 @@ to bottom the first time.
 _________________________________________________________________
 STATUS
 
-Template. The service tests pass on a PC (including streaming, cancellation and a 4 MB+ image), and the debug and release APKs
-build against the ATAK 5.7.0 CIV SDK with gRPC 1.84.0, using the services as a published library
-(`com.example:calc-services:1.0.0` from Maven local). I checked the APK contents: the gRPC
-server, Guava and protobuf are bundled; androidx.core and okio are not (ATAK supplies them); gRPC
-class names survive the release build. **Not yet run on a device.**
+Template. The service tests pass on a PC (including streaming, cancellation, a 4 MB+ image, and
+the terrain link round trip). The plugin's debug and release APKs build against the ATAK 5.7.0
+CIV SDK with gRPC 1.84.0, using the services' contract as a published library
+(`com.example:calc-proto:2.1.0` from Maven local); the plugin APK no longer contains the service
+code. The local services app (`services-app/`) builds as its own APK. **The split into two APKs
+(binding across apps, package visibility, the terrain link on real elevation data) has not yet
+been run on a device.**
 
 _________________________________________________________________
 POINT OF CONTACTS
@@ -61,12 +64,14 @@ Android 7.0 (API 24) or newer, as required by grpc-binder.
 _________________________________________________________________
 COMPILATION
 
-    ./gradlew -p services test publishToMavenLocal   # test the services, publish com.example:calc-services
-    ./gradlew assembleCivDebug          # app/build/outputs/apk/civ/debug/
+    ./gradlew -p services test publishToMavenLocal   # test the services, publish calc-proto + calc-services
+    ./gradlew -p services-app assembleDebug          # the local services app: services-app/build/outputs/apk/debug/
+    ./gradlew assembleCivDebug          # the plugin: app/build/outputs/apk/civ/debug/
     ./gradlew assembleCivRelease        # always test a release build too (see Part 8)
 
-The services are a separate build that publishes a library; the plugin depends on that library
-and never runs protoc. Publish the services before the first plugin build (Part 5).
+Three builds. The services build publishes the contract (`calc-proto`) and the implementations
+(`calc-services`); the plugin depends on the contract only and never runs protoc; the services
+app builds the services from source. Publish the services before the first plugin build (Part 5).
 
 _________________________________________________________________
 DEVELOPER NOTES
@@ -141,8 +146,8 @@ What to notice:
 
 When the **services** are built, the **Gradle protobuf plugin** runs the protobuf compiler
 (`protoc`) on each `.proto` file and produces Java source. You never edit or commit the
-generated code; it lives under `services/build/generated/` and is published inside the
-`com.example:calc-services` library. The plugin gets it from that library, so the plugin's own
+generated code; it lives under `services/calc-proto/build/generated/` and is published inside
+the `com.example:calc-proto` library. The plugin gets it from that library, so the plugin's own
 build has no protoc step. From `calc.proto` you get:
 
 - **Message classes** (`LatLon`, `RangeBearingRequest`, ...). These are immutable. You build them
@@ -322,104 +327,246 @@ The codes you'll meet most:
 
 ## 2.1 The big picture
 
+Two APKs, four processes:
+
 ```
-            one APK: this plugin
-┌──────────── ATAK process ─────────────────────┐        ┌──── "<package>:svc" process ────────┐
-│ LocalServicesPlugin (toolbar button + pane)   │        │ LocalServiceHost (Android Service)  │
-│                                               │        │   gRPC server (grpc-binder)         │
-│ CalcGrpc.newStub(channel).rangeBearing(...)   │ Binder │     └─ CalcService    (services)    │
-│   channel = GrpcChannels.local(...)  ─────────┼───────►│                                     │
-│          or GrpcChannels.remote("host:port") ─┼──┐     │ NO ATAK classes in this process     │
-└───────────────────────────────────────────────┘  │     └─────────────────────────────────────┘
-                                                   └── network ──► the real gRPC server
+  APK 1: this plugin                                                APK 2: the local services app
+┌─ ATAK process ────────────────────────────┐                     ┌─ com.example.localservices ──────┐
+│ LocalServicesPlugin (toolbar, pane)       │   Binder            │ LocalServiceHost: gRPC server    │
+│   channel = GrpcChannels.local(...) ──────┼────────────────────►│   └─ CalcService, propagation... │
+│          or GrpcChannels.remote(...) ─────┼──► network server   │         │ child-service clients  │
+│                                           │                     │         │ (TakTerrain channel)   │
+│ TerrainProvider (ElevationManager) ─┐     │                     └─────────┼────────────────────────┘
+│ plugin's own Elevation calls ───────┼──┐  │                               │ Elevation (spec), Binder
+└─────────────────────────────────────┼──┼──┘                               │
+          terrain link (2.6) ─────────┘  │  ┌─ ":terrain" process (APK 1) ──▼───────────────────────┐
+                                         └─►│ TerrainService: the TAK terrain service               │
+                                            │   ElevationService (elevation.proto) + tile cache     │
+                                            │   TerrainLinkService ◄── ATAK's heights                │
+                                            └───────────────────────────────────────────────────────┘
+  ":equipment" process (APK 1): EquipmentManagerService, AIDL from the plugin (4.5)
 ```
+
+- **The plugin** (`app/`) runs inside ATAK. It only has the services' *contract* (the generated
+  stubs and messages, `com.example:calc-proto`), not their code.
+- **The local services app** (`services-app/`) is an ordinary Android app with no screen. It runs
+  the service code (`com.example:calc-services`) and serves it over grpc-binder. It's built,
+  signed and installed separately from the plugin, and isn't part of the plugin's TAK submission.
+- **The TAK terrain service** (`terrain/TerrainService`, the plugin's `:terrain` process) is the
+  Elevation microservice on the phone, backed by ATAK's elevation data (2.6). The services that
+  call an elevation service remotely get a client for this one instead.
+- **The equipment manager** stays in the plugin's APK, in its own `:equipment` process, on a
+  small AIDL interface (4.5): it's tied to this plugin, not to the shared services.
 
 **The key idea:** the plugin always uses the generated stub. Choosing local or remote only
 means choosing which channel to give the stub:
 
 ```java
 ManagedChannel channel = local
-        ? GrpcChannels.local(pluginContext, MapView.getMapView().getContext())  // this phone
-        : GrpcChannels.remote("10.0.0.5:9090");                                 // a server
-CalcGrpc.CalcStub calc = CalcGrpc.newStub(channel);                             // same either way
+        ? GrpcChannels.local(MapView.getMapView().getContext())   // the services app on this phone
+        : GrpcChannels.remote("10.0.0.5:9090");                   // a server
+CalcGrpc.CalcStub calc = CalcGrpc.newStub(channel);               // same either way
 ```
 
-## 2.2 Running code outside ATAK: the second process
+## 2.2 Why the services are their own app
 
-You already know that ATAK loads a plugin's classes **into ATAK's own process**. That's why ATAK
-classes like `MapView` are simply there.
+They used to run in a second process of the plugin's APK. As their own app:
 
-But to Android, the plugin APK is also an ordinary installed app. If its `AndroidManifest.xml`
-declares a `<service>`, Android can start that service in a **separate process** that runs the
-same APK *without* ATAK:
+- **Their own toolchain.** The plugin must build with what TAK's signing pipeline accepts (Java
+  17, its AGP). The services app doesn't go through that pipeline. (The phone still limits which
+  Java *library* APIs exist: see Part 6.)
+- **Their own release cycle.** Update the services without re-signing the plugin, and the other
+  way round. The price: the two can be on different versions, so `.proto` changes must stay
+  wire-compatible (2.7).
+- **No ATAK in the process, by construction.** The services app can't even compile against ATAK
+  classes, so the old `NoClassDefFoundError` trap is gone.
+- **If it crashes, only it goes down.** ATAK keeps running; local calls fail with `UNAVAILABLE`
+  until Android restarts it on the next call.
 
-```xml
-<service
-    android:name=".localsvc.LocalServiceHost"
-    android:process=":svc"
-    android:exported="true" />
-```
+What it costs: a second APK to install (and keep installed), and the package-visibility entry in
+2.3.
 
-- **`android:process=":svc"`** names that process `com.atakmap.android.localsvctemplate.plugin:svc`.
-- **`android:exported="true"`** is required because ATAK is a *different* app, and Android
-  otherwise blocks other apps from connecting to a service.
-
-TPC's own `helloworld` and `smsservice` sample plugins do the same thing.
-
-The two processes share **nothing** in memory:
-
-| | Plugin code (ATAK process) | `LocalServiceHost` + services (`:svc` process) |
-|---|---|---|
-| ATAK classes (`com.atakmap.*`) | available | **not available** (crash: `NoClassDefFoundError`) |
-| Libraries the build excludes (OkHttp, okio, androidx core/fragment/lifecycle) | ATAK supplies them | **not available** |
-| Everything else in the APK (gRPC, protobuf, your services) | available | available |
-| `static` fields and singletons | ATAK's copy | a separate, empty copy |
-| If it crashes | ATAK goes down | only `:svc` goes down; ATAK keeps running |
-
-## 2.3 Getting gRPC across processes: grpc-binder
+## 2.3 Getting gRPC across apps: grpc-binder
 
 **Binder** is Android's built-in way for processes to talk; every Android service call uses it.
 **grpc-binder** is an official gRPC transport that sends gRPC calls over Binder instead of the
-network. So:
+network, between processes of one app or between two apps alike. No AIDL is involved:
 
-- **In `:svc`,** `LocalServiceHost` creates a gRPC server with `BinderServerBuilder` and hands
-  Android its connection point from `onBind()`.
+- **In the services app,** `LocalServiceHost` (an exported `<service>`) creates a gRPC server
+  with `BinderServerBuilder` and hands Android its connection point from `onBind()`.
 - **In ATAK,** `GrpcChannels.local()` creates a channel with `BinderChannelBuilder`, pointed at
-  `LocalServiceHost`. On first use, the channel asks Android to connect. Android starts the
-  `:svc` process if it isn't running.
+  `com.example.localservices/.LocalServiceHost`. On first use, the channel asks Android to
+  connect, and Android starts the services app if it isn't running.
 - Everything else (stubs, observers, status codes, deadlines, streaming) works exactly as it
   does over the network.
 
 When the plugin shuts the local channel down (`onStop`), nothing is connected any more, and
-Android stops `LocalServiceHost` and its process.
+Android stops `LocalServiceHost` and the services app's process.
+
+**Package visibility (Android 11+).** The plugin's code runs inside ATAK, so it's *ATAK* that
+binds, and ATAK can only see apps matching its manifest's `<queries>`. ATAK 5.7 queries for
+`com.atakmap.app.component` (how it finds plugins) and for `VIEW` with any MIME type. The services
+app declares a do-nothing activity, `VisibleToAtak`, with a `VIEW` filter on a made-up MIME type,
+which is enough to make it visible. Don't use `com.atakmap.app.component` instead: ATAK would
+try to load the services app as a plugin. If the bind silently never happens, this is the first
+thing to check (Part 8).
 
 ## 2.4 Security: who may connect
 
-Because the service is `exported`, any app on the phone could *try* to connect. grpc-binder
-checks the other side's identity on every connection. **By default it only trusts the same
-app on both ends**, and ATAK and this plugin are different apps. So both sides are told who to
-trust, using `AllowPackages`:
+`LocalServiceHost` is `exported`, so any app on the phone could *try* to connect. grpc-binder
+checks the other side's identity on every connection, and **by default only trusts the same app
+on both ends**. Here the ends are always different apps, so both sides are told whom to trust
+(`AllowPackages`, one copy in each APK):
 
-- **The service** (`LocalServiceHost`) allows ATAK (`BuildConfig.ATAK_PACKAGE_NAME`, i.e.
-  `com.atakmap.app.civ`) and the plugin itself:
+- **The services** (`LocalServiceHost`) allow ATAK (`com.atakmap.app.civ`, `.mil`), per service:
   ```java
-  .servicePolicy(CalcGrpc.SERVICE_NAME, callers)   // one line per service
+  .servicePolicy(CalcGrpc.SERVICE_NAME, atak)   // one line per service
   ```
-- **The client** (`GrpcChannels.local`) only connects to a service belonging to the plugin's
-  own package.
+  The caller Android reports is **ATAK, not the plugin**: the plugin runs in ATAK's process. So
+  this tells ATAK from other apps, but not this plugin from other ATAK plugins. If that matters,
+  add a check of your own on top (e.g. a token in the call metadata).
+- **The plugin** (`GrpcChannels.local`) only connects to the package `com.example.localservices`.
+  That's by name; for production, also pin the services app's signing certificate
+  (`SecurityPolicies.hasSignatureSha256Hash(...)`), since the app is no longer signed with the
+  plugin's key.
 
 A refused connection fails with `PERMISSION_DENIED`.
 
 ## 2.5 Threads, briefly
 
 - **In ATAK:** all observer callbacks run on the UI thread (`GrpcChannels` sets
-  `.executor(UI_THREAD)`). Update views freely, but keep the work light.
-- **In `:svc`:** the service's methods run on gRPC's worker threads, and several calls can run
-  at once. Service code must be thread-safe, just as it already had to be on the server.
+  `.executor(UI_THREAD)`). Update views freely, but keep the work light. `TerrainProvider` does
+  its elevation lookups on its own thread.
+- **In the services app:** the service's methods run on gRPC's worker threads, and several calls
+  can run at once. Service code must be thread-safe, just as it already had to be on the server.
   `CalcService` keeps no shared state, so it's safe as it is; a service that stores things
   between calls needs thread-safe collections (`ConcurrentHashMap`) or locking.
 
-## 2.6 Shared data: the Registry
+## 2.6 Terrain: the TAK terrain service
+
+`elevation.proto` defines the **Elevation** service: profiles along a path, line of sight, bulk
+heights and the EGM96 geoid. On a server it's the elevation microservice. On the phone it's the
+**TAK terrain service**, `TerrainService`, which runs in the plugin's own `:terrain` process (like
+the equipment manager), backed by whatever DTED, SRTM or lidar the user has loaded in ATAK.
+
+### Who calls it: child-service clients
+
+The services are written to be *given* clients for the services they call ("child" services),
+not to create them. So nothing in them changes on the phone; `LocalServiceHost` in the services
+app hands them clients on different channels:
+
+```java
+// services-app LocalServiceHost.onCreate()
+terrain = TakTerrain.channel(this);                              // Binder → the plugin's :terrain
+new PropagationService(ElevationGrpc.newBlockingStub(terrain), ...)  // the constructor the server uses
+```
+
+| child service | on a server | on the phone |
+|---|---|---|
+| Elevation | network channel to the elevation microservice | `TakTerrain.channel()`: Binder to the plugin's TAK terrain service |
+| one that also runs in the services app | network channel | in-process channel (`InProcessChannelBuilder`, `io.grpc:grpc-inprocess`) |
+
+The plugin calls the same service on `GrpcChannels.terrain(...)` (the line-of-sight example).
+`TerrainService` lets in ATAK (the plugin's code) and the services app; the services app only
+connects to the plugin's package (and has it in its `<queries>`, to be able to see it).
+
+### The rpcs
+
+| rpc | |
+|---|---|
+| `GetProfile` | heights along a polyline: `max_points` 0 = at the waypoints, 1 = the midpoint, n = n points evenly spaced by great-circle length, ends included |
+| `GetLineOfSight` | does the straight line between two points clear the terrain? The first intersection if not, and the minimum clearance |
+| `BulkProfile` | many profiles, streamed back one per request, in order |
+| `BulkElevation`, `BulkLineOfSight`, `BulkGeoid` | many points / lines, answered in one message, in order |
+| `GetGeoid` | EGM96 geoid height (HAE − MSL) |
+| `GetStats` | the terrain link, the data in the cache, cache performance |
+
+Bulk calls check every item first: one bad item fails the whole call with `INVALID_ARGUMENT`
+naming it (`requests[2].waypoints[1]: latitude 100 ...`), and nothing is returned. No data at a
+point isn't an error: `has_data` is false and the heights are NaN; line of sight answers
+`NO_DATA` when an end it needs (AGL heights) has none.
+
+### Getting the heights out of ATAK: the terrain link
+
+`:terrain` has no ATAK classes (a separate process never does), so `ElevationManager` is out of
+its reach, and ATAK's process can't be called into (ATAK exports no service a plugin can add to).
+So the plugin, in ATAK's process, calls *in* and holds a stream open the other way round
+(`terrain.proto`, internal to the plugin):
+
+```
+ATAK process (TerrainProvider)                    :terrain (TerrainLinkService)
+  Attach ─────────────── one long-lived call ───────────►
+         ◄────────────── GridRequest {id, bounds, rows x cols,      a cache tile the Elevation
+                                      max_resolution_m, fill_holes}  service doesn't have yet
+  ElevationManager.getElevation(grid posts)   (own thread)
+         ─────────────── GridReply {id, float values} ──►  matched by id, into the cache
+```
+
+- **On the device only.** ATAK's terrain goes from ATAK's process to `:terrain`, nowhere else.
+- **While the plugin runs.** `LocalServicesPlugin.onStart()` opens the terrain channel and starts
+  `TerrainProvider`; `onStop()` ends them. The call *is* the link: `withWaitForReady()` makes it
+  wait until `:terrain` is up. If `:terrain` stops or crashes, the call ends and `TerrainProvider`
+  attaches again (backoff 1 s → 30 s). If ATAK stops, `:terrain` sees the call end and Elevation
+  calls get `UNAVAILABLE` until a plugin attaches. The link also keeps `:terrain` (and its cache)
+  alive while the plugin runs.
+- **Starting up.** An Elevation call can start `:terrain` (the services app calling first) and get
+  there before the plugin's `Attach`; a fetch waits up to 5 s for a provider before failing
+  (`TerrainLinkService.DEFAULT_ATTACH_WAIT_MS`).
+- **For service code** it's an interface, `TerrainSource`. `ElevationService` takes one; in
+  tests (`FakeAtak`), or on a server with its own DEM, pass something else.
+
+### Grids, resolution and the cache
+
+The Elevation service never asks ATAK for single points. It asks for **tiles**: 256 × 256 posts
+on fixed grids at 3", 1", 1/3" or 1/9" of arc (about 93, 31, 10 and 3.4 m), and samples heights
+from them (bilinear). Neighbouring tiles share their edge posts, so every point comes from one
+tile. Why:
+
+- **One request per area, not per point.** A tile request is a few bytes; the reply is 256 KB of
+  floats. A 20 km line of sight at 31 m needs 668 samples but only 2–4 tiles, fetched once and
+  then shared by every later call over the same ground.
+- **ATAK reads each of its own elevation tiles once per grid.** Its batch lookup queries its
+  sources once over the grid's bounds and samples all posts from each source tile in native code.
+- **A resolution cap.** ATAK normally uses the finest data it has. Each grid is fetched with
+  ATAK's `maxResolution` at half the grid spacing, so a 31 m grid reads DTED2 / SRTM, not 1 m
+  lidar. Posts that leaves empty are filled in a second, uncapped pass from whatever finer data
+  covers them (`fill_holes`), so the grid has the coarse data where it exists and the fine data
+  only where it's needed.
+- **`resolution_m`** in a request picks the nearest grid (30 → 1", 10 → 1/3", 5 → 1/9"); 0 is 1",
+  matching DTED2 and SRTM 1". Finer grids cost more tiles for the same area (a 1/9" tile is
+  only ~870 m across): one call may need at most 512 tiles, beyond which it fails with
+  `RESOURCE_EXHAUSTED`.
+- **Geoid** heights come from ATAK the same way, on a 15' grid (EGM96's own spacing), and give
+  `msl_m = hae_m - geoid_m`.
+- **The cache** keeps 64 MB of tiles (`ElevationService.DEFAULT_CACHE_BYTES`, about 250 tiles),
+  least recently used first out. Concurrent calls needing the same tile share one fetch. It lives
+  as long as `:terrain`, i.e. while the plugin runs. `GetStats` shows what's in it
+  (tiles and no-data posts per grid) and how it's doing (hits, misses, evictions, fetch times).
+
+### Line of sight
+
+The terrain is sampled along the great circle at the grid's spacing. At each sample, the earth's
+curvature is added as a bulge, d·(D−d) / (2·k·R), with `k_factor` 1 for the geometric straight
+line (the default) or 4/3 for the usual radio allowance. The line runs between the two ends'
+heights, given AGL (the default), HAE or MSL. The first sample where terrain reaches the line
+blocks it, and the crossing is placed between that sample and the one before. Samples without
+data don't block; they're counted in `no_data_count`. Mid-path the bulge is about 8 m over
+20 km and 31 m over 40 km (k = 1; three quarters of that with k = 4/3), so it matters at the
+ranges this is for.
+
+`ElevationServiceTest` (fake ATAK) and `TerrainLinkTest` (the real link, over in-process gRPC)
+cover all of this on the PC, as the plugin's unit tests (`./gradlew testCivDebugUnitTest`). The
+classes in `terrain/` other than `TerrainProvider` and `TerrainService` are plain Java.
+
+## 2.7 Versions: two APKs, one contract
+
+The plugin and the services app are installed separately, so a phone can have a newer one of
+either. Keep `.proto` changes **wire-compatible**: add fields and rpcs, never renumber or retype
+a field, and never remove one that the other side may still use (mark it `reserved`). Calling an
+rpc the installed services app doesn't have yet fails with `UNIMPLEMENTED`: handle that in the
+plugin rather than assuming both were updated together.
+
+## 2.8 Shared data: the Registry
 
 The landing pane, the zone tools and any service that needs plugin-wide data share **one**
 `Registry` object (`model/Registry.java`). The plugin creates it and passes the same instance to
@@ -457,7 +604,25 @@ list, and which nodes are assigned to each zone.
     throws `ConcurrentModificationException`);
   - nothing else runs while the lock is held, so there's nothing to deadlock on.
 
-## 2.7 Where nodes come from: CoT → marker → map listener → Registry
+## 2.8.1 The pane: one row of actions
+
+The plugin has **one pane**: the lists (nodes, waypoints, zones), with a row of icons above them.
+An icon doesn't change the pane. It opens something next to it, like ATAK's own drawing button:
+
+| Icon | Opens |
+|---|---|
+| Zones | the zone toolbar on the map (`ZoneToolbar.toggle()`) |
+| Coverage | the coverage dialog for the **ticked** nodes (`registry.selectedNodes()`) |
+| Examples | a list of the three calculation examples (Part 4) |
+| Settings | the plugin's Tool Preferences (`SettingsActivity.start(KEY, null)`) |
+
+What applies to one node sits on that node's row: the tick box (selection), and the gear for its
+equipment (4.5). Calls report in the **status strip** under the icons: progress while they run,
+then the result or error. Its ✕ cancels a running call, or hides the strip when nothing is
+running. To add an action, add one `ImageButton` (style `actionIcon`) to `main_layout.xml` and
+one line in `LocalServicesPlugin.bindViews()`.
+
+## 2.9 Where nodes come from: CoT → marker → map listener → Registry
 
 A real plugin gets nodes from several places: your own device (the self marker, with equipment
 details you set on it), PLI from other users running the plugin, and nodes the user places with
@@ -521,12 +686,13 @@ Here is what happens when you press **1. Range/bearing** with "Run services on d
          .rangeBearing(request, observer);
    ```
    It returns immediately.
-4. **The channel connects** (first call only). Android starts the `:svc` process, and
-   `LocalServiceHost.onCreate()` builds and starts the gRPC server with `CalcService`
+4. **The channel connects** (first call only). Android starts the local services app, and
+   `LocalServiceHost.onCreate()` builds and starts the gRPC server with its services
    registered. Its `onBind()` hands back the connection point, and both sides run their
    `AllowPackages` checks. `withWaitForReady()` makes the call wait through all of this rather
-   than fail.
-5. **The request crosses to `:svc`** over Binder. gRPC finds the `RangeBearing` rpc and runs
+   than fail. In the meantime `TerrainProvider` attaches its terrain link on the same channel
+   (2.6).
+5. **The request crosses to the services app** over Binder. gRPC finds the `RangeBearing` rpc and runs
    `CalcService.rangeBearing(request, reply)` on a worker thread.
 6. **The service does its work.** It checks the request, calculates range and bearing, then
    calls `reply.onNext(result)` and `reply.onCompleted()`.
@@ -635,6 +801,16 @@ message RenderHeatmapUpdate {
   `bytes chunk` field in the `oneof`, sent several times, which the client appends together.
   That keeps memory down and allows cancelling part-way. For a few MB, one message is simpler
   and fine.
+- **The coverage dialog uses the same call.** Its Generate sends `RenderHeatmap` over the
+  dialog's area, with the ticked nodes as `sites` and the dialog's `frequency_mhz` and `range_m`
+  (the stand-in ignores those three; the real service models them).
+- **Transparency carries over.** Each new map replaces the last, and starts at the
+  transparency the user set on the old one with ATAK's radial slider. ATAK keeps that value in
+  its GRG raster layer (`GRGMapComponent.getLayer()`), keyed by dataset name, which for a KMZ is
+  the file name, and reads it only when drawing. So `CoverageMap.show()` reads the old map's
+  value before deleting it, and sets it under the new file's name before the import starts. The
+  first frame drawn already has it. The value isn't kept across restarts (coverage is cleared
+  on start anyway).
 
 ## 4.4 What to copy for the real endpoints
 
@@ -647,50 +823,201 @@ message RenderHeatmapUpdate {
 `simulate_ms` in the requests is **demo only**. It slows the examples down so the progress bar
 has something to show. Leave it out of real protos.
 
+## 4.5 Equipment: a node's radios, live, from the equipment manager (AIDL)
+
+Every node has equipment fitted, and each radio can be watched and set. That's the job of the
+**equipment manager**: radio code that lives in this plugin's APK but runs in its own Android
+service and process (`EquipmentManagerService`, `android:process=":equipment"`). If the radio
+code crashes, only that process dies, never ATAK; Android starts it again the next time the
+plugin binds. The plugin UI (in ATAK's process) talks to it over AIDL, not gRPC: it's on the
+same device, in the same APK, and only needs small objects.
+
+```
+ATAK process                                   ":equipment" process (same APK)
+EquipmentDialog ── EquipmentLink ──AIDL/Binder──► EquipmentManagerService ──► StandInRadios
+     ▲  UI thread      │ binds, reconnects,          checks the caller,          (replace with the
+     └─────────────────┘ catches RemoteException     passes status out           real radio code)
+```
+
+**The contract** (`app/src/main/aidl/.../equipment/`):
+
+| Call | What it does |
+|---|---|
+| `getCapabilities(ids)` | each radio's settings: `RadioCapability` → `RadioSetting`s, each a **LIST**, a **RANGE** or a **BOOL** |
+| `getStatus(ids)` | each radio now: connected, when it last reported, each setting's value (`RadioStatus`) |
+| `apply(configs)` | `RadioConfig`s holding only the settings to change; all or nothing; returns null or why not |
+| `register` / `unregister` | live `RadioStatus` pushed to an `IRadioStatusListener` |
+
+Ids that aren't radios are simply left out, so the plugin sends every equipment id and never
+decides what is a radio. Values travel as text ("45.125", "true"), so a list can hold numbers or
+words. The key → value maps go over the wire as two string lists (`Values`): a `Bundle` or
+`Parcel.writeMap` looks classes up by name when read, and inside ATAK's process the plugin's
+classes come from a different class loader, so that fails.
+
+**`EquipmentLink`** (the plugin side) is what makes the separate process safe to depend on:
+every call can throw `RemoteException` (the process died) and is caught; on
+`onServiceDisconnected` Android restarts the service and calls `onServiceConnected` again, which
+re-registers and re-reads; on `onBindingDied` it binds afresh. Status arrives on a binder thread
+and is posted to the UI thread; calls out run on a worker thread, never the UI thread. Nothing
+is delivered after `close()`.
+
+**The dialog** (the gear on a node's row; hidden if the node has no equipment):
+
+```
+● VHF manpack  rf01-vhf-radio-a                                   live
+  Frequency (MHz)   Power (dBm)      Bandwidth (kHz)
+  [45.125]          [37 → 40]        [25]
+○ Mesh radio  rf01-mesh-radio                       disconnected, last seen 2 min ago
+  [1350]            [0]              [1250]          ← greyed out
+```
+
+- One row per radio, one cell per setting, all on one screen. Each cell shows the radio's
+  **live** value in ATAK's own button style.
+- Tap a cell to change it: a LIST opens buttons, a RANGE a slider (both `Picker`, 4.6), a BOOL
+  toggles. The change shows as `live → wanted`, highlighted, **until the radio reports the new
+  value**, so the user sees a change land, not just that Apply was pressed.
+- Apply ("Apply 2") sends one `RadioConfig` per changed radio with only what changed. If the
+  manager refuses, its reason is shown and nothing is applied.
+- Disconnected radios, and everything while the manager is down, are read-only. Edits not yet
+  sent are kept across a manager restart.
+
+**Where the ids come from:** the node feed puts them on the node's marker,
+`marker.setMetaStringArrayList(NodeDto.KEY_EQUIPMENT, ids)`, with the other node details (2.9).
+
+**Plugging in the real radio code:** replace `StandInRadios`, keeping its methods
+(`capability`, `status`, `apply`, `shutdown`) and calling `onChange` whenever a radio's status
+changes. Nothing in the plugin UI changes. The stand-in has a VHF radio (lists) and a mesh
+radio (a power range) that starts disconnected and connects after 20 s; radios report every
+5 s and take 1.5 s to show an applied change.
+
+## 4.6 `Picker`: buttons for a list, a slider for a range
+
+`ui/Picker` picks one value. It's used by the equipment dialog and by the settings screen:
+
+```java
+Picker<Double> power = Picker.slider(ctx, 0, 33, 1, current, v -> v + " dBm", v -> changed());
+Picker<String> move  = Picker.buttons(ctx, choices, "swap", v -> v, v -> save(v));
+layout.addView(power.view());
+double chosen = power.value();   // always one offered: the start value is matched to one
+```
+
+- **`buttons`** takes any list (numbers, words) and shows one button per item, up to 5 to a
+  row (more split into even rows), with the chosen one selected. The second function is the
+  button's label.
+- **`slider`** moves in `step`s from min to max (a step of 0 gives 100 even steps), with the
+  value beside it.
+- `onChange` gets each new value the user picks. The value lives in the `Picker`, not the
+  view, so the view can be taken out of a layout and put back.
+
+The caller decides which to use from what the service sent: one `if` on whether a range came.
+
+**It looks like ATAK** because it uses ATAK's own resources, as the SDK samples do
+(`com.atakmap.app.R`). Buttons are ATAK's `darkButton` style, the one behind ATAK's own toggle
+buttons, and the chosen one is drawn through `btn_gray`'s selected state. The slider is the
+plain `SeekBar` ATAK's screens use, with ATAK's `tickmark` drawable when it has 20 steps or
+fewer. Booleans on the settings screen are ATAK's `PanSwitchPreference`. ATAK's resource ids
+only mean something in ATAK's context (in the plugin's context they'd point at the plugin's own
+resources), so `Picker` always builds its views in ATAK's context. ATAK's `DiscreteSeekBar`
+isn't used: ATAK itself doesn't use it, and it labels every tick, which doesn't work for a
+0–100,000 range.
+
+**The settings screen uses the same rule.** Each optimisation parameter from `ListAlgorithms`
+(`calc.proto`'s `Parameter`) has a `kind`, the same three as a radio's `RadioSetting`:
+
+| `kind` | Shown as |
+|---|---|
+| `LIST` (`choices`) | buttons |
+| `RANGE` (`range`: min, max, step) | a slider |
+| `BOOL` | a switch (ATAK's `PanSwitchPreference`) |
+
+The slider and buttons are `PickerPreference`, a preference row holding a `Picker`. It stores
+the value as text, like the others ("20000", "swap"), so `applyTo()` sends it unchanged.
+Android reuses preference rows as the screen scrolls, so the row builds its picker again
+from the stored value each time it's shown, and stores every change at once.
+
+**About "deprecated":** Android deprecated `android.preference` in favour of AndroidX, but
+ATAK's Settings screen is built on it, and ATAK 5.7 has no other way for a plugin to add
+settings (the SDK's own samples use `PluginPreferenceFragment` too). So the plugin keeps to it,
+and avoids the deprecated calls it doesn't need: values are read and written through ATAK's
+`AtakPreferences`, not `PreferenceManager.getDefaultSharedPreferences`. One trap:
+`android:dependency` in the plugin's preferences XML crashes ATAK, because
+`PluginPreferenceFragment` moves the preferences into a new screen where the dependency can't be
+found. The fragment greys the remote address out in code instead.
+
 # Part 5: The files, one by one
 
 ```
 LocalServicesTemplate/
 ├── build.gradle                  root: the Android Gradle plugin
 ├── settings.gradle               includes :app only (services: see includeBuild below)
-├── services/                     THE SERVICES: their own build, publishes com.example:calc-services
-│   ├── settings.gradle           makes services/ a standalone build (the services team's repo)
-│   ├── build.gradle              protobuf plugin config (lite), gRPC dependencies, publishing
-│   ├── src/main/proto/           the raw .proto files     ← the real services' .proto files go here
-│   │   └── calc.proto            the example contract
-│   ├── src/main/proto-include/   import-only .proto files (1.4)
-│   ├── src/main/java/            the core service code    ← the real service classes go here
-│   │   └── .../calc/CalcService.java, Png.java   the example implementation
-│   └── src/test/java/            PC tests
-│       └── .../calc/CalcServiceTest.java         progress, cancel, 4 MB+ image
+├── services/                     THE SERVICES: their own build (the services team's repo)
+│   ├── settings.gradle           two libraries, versioned together
+│   ├── build.gradle              shared: version, Java 17, publishing
+│   ├── calc-proto/               THE CONTRACT -> com.example:calc-proto (the plugin uses this)
+│   │   ├── build.gradle          protobuf plugin config (lite), gRPC dependencies
+│   │   ├── src/main/proto/       the raw .proto files     ← the real services' .proto files go here
+│   │   │   ├── calc.proto        the example contract
+│   │   │   ├── elevation.proto   profiles, line of sight, heights, geoid (2.6)
+│   │   │   └── terrain.proto     the terrain link, ATAK process <-> :terrain (internal, 2.6)
+│   │   └── src/main/proto-include/   import-only .proto files (1.4)
+│   └── calc-services/            THE CODE -> com.example:calc-services (the services app runs this)
+│       ├── src/main/java/        the core service code    ← the real service classes go here
+│       │   └── .../calc/CalcService.java, Png.java          the example implementation
+│       └── src/test/java/        PC tests
+│           └── .../calc/CalcServiceTest.java                progress, cancel, 4 MB+ image
+├── services-app/                 THE LOCAL SERVICES APP: its own build and APK (2.2)
+│   ├── settings.gradle           includeBuild('../services'): the services from source
+│   ├── build.gradle              com.example.localservices, calc-services + grpc-binder
+│   └── src/main/
+│       ├── AndroidManifest.xml   LocalServiceHost (exported), VisibleToAtak (2.3), <queries> for ATAK + plugin
+│       └── java/com/example/localservices/
+│           ├── LocalServiceHost.java    runs the gRPC server; one line per service; child clients
+│           ├── TakTerrain.java          the channel to the plugin's TAK terrain service (2.6)
+│           ├── AllowPackages.java       only ATAK may connect (2.4)
+│           └── VisibleToAtak.java       makes this app visible to ATAK (2.3)
 └── app/                          THE PLUGIN
-    ├── build.gradle              com.example:calc-services, grpc-binder + grpc-okhttp, minSdk 24
+    ├── build.gradle              com.example:calc-proto, grpc-binder + grpc-okhttp, minSdk 24
     ├── proguard-gradle.txt       keep rules for gRPC and protobuf (release builds)
     └── src/main/
-        ├── AndroidManifest.xml   declares LocalServiceHost (process ":svc")
-        ├── res/layout/main_layout.xml   demo pane
+        ├── AndroidManifest.xml   the terrain service (":terrain") and equipment manager (":equipment")
+        ├── res/layout/main_layout.xml   the pane: action icons, status strip, lists (2.8.1)
         └── java/.../plugin/
-            ├── LocalServicesPlugin.java     the plugin + demo buttons         (ATAK process)
-            ├── GrpcChannels.java            local(...) / remote("host:port")  (ATAK process)
+            ├── LocalServicesPlugin.java     the plugin + the actions          (ATAK process)
+            ├── GrpcChannels.java            local / remote / terrain channels (ATAK process)
+            ├── terrain/                     the TAK terrain service (2.6)
+            │   ├── TerrainService.java      the Android service in ":terrain": the gRPC server
+            │   ├── ElevationService.java    elevation.proto                   (:terrain)
+            │   ├── TileCache.java, Geo.java tiles, sampling; geodesy          (:terrain)
+            │   ├── TerrainLinkService.java  receives ATAK's heights           (:terrain)
+            │   └── TerrainProvider.java     sends ATAK's heights              (ATAK process)
+            │                                tests: app/src/test/.../terrain/
+            ├── coverage/                    coverage dialog, the map overlay and its scale
+            ├── equipment/                   the equipment manager (":equipment") and its dialog (4.5)
+            │                                AIDL in src/main/aidl/.../equipment/
+            ├── ui/Picker.java               list -> buttons, range -> slider (4.6)
+            ├── PickerPreference.java        a settings row holding a Picker (4.6)
             └── localsvc/
-                ├── LocalServiceHost.java    runs the gRPC server              (:svc process)
-                └── AllowPackages.java       who may connect                   (both)
+                ├── TerrainProvider.java     ATAK's elevation -> the local services (2.6)
+                └── AllowPackages.java       who may connect (GrpcChannels, equipment manager)
 ```
 
 The generated gRPC code isn't in the tree, and it isn't generated by the plugin's build either.
 
-**How the services reach the plugin.** `services/` stands in for the services team's repo. Its
-build generates the lite code from the `.proto` files, compiles it with the service classes, and
-publishes the lot as one versioned library, `com.example:calc-services`. The plugin depends on it
-like any other library:
+**How the services reach the plugin and the services app.** `services/` stands in for the
+services team's repo. Its build generates the lite code from the `.proto` files and publishes two
+versioned libraries: `com.example:calc-proto` (the generated code: the contract) and
+`com.example:calc-services` (the service classes, which depend on calc-proto). The plugin only
+needs the contract:
 
 ```groovy
-implementation 'com.example:calc-services:1.0.0'    // app/build.gradle
+implementation 'com.example:calc-proto:2.1.0'    // app/build.gradle
 ```
 
 ```
-services build:  .proto + CalcService ──protoc + javac──► calc-services-1.0.0.jar ──publish──► Maven repo
-plugin build:                                Maven repo ──► app (no protoc, no .proto files)
+services build:  .proto ──protoc──► calc-proto-2.0.0.jar ─────────┐
+                 CalcService, ... ──javac──► calc-services-2.0.0.jar ─┴─publish──► Maven repo
+plugin build:                      Maven repo ──► app (calc-proto only: no protoc, no service code)
+services app:    ../services from source (includeBuild) ──► services-app (calc-services)
 ```
 
 - **Where it's published:** `publishToMavenLocal` puts it in `~/.m2`, which the plugin's build
@@ -700,7 +1027,8 @@ plugin build:                                Maven repo ──► app (no protoc
   and add that repository to `app/build.gradle`.
 - **Versions:** bump `version` in `services/build.gradle` on every `.proto` or service change,
   publish, then change the version in `app/build.gradle` to match. Always pin an exact version,
-  never `+` or `latest.release`.
+  never `+` or `latest.release`. Keep `.proto` changes wire-compatible (2.7): the installed
+  services app may be older or newer than the plugin.
 - **The protobuf runtime comes with it:** the library's `api` dependency on `grpc-protobuf-lite`
   brings `protobuf-javalite`, which is bundled into the plugin APK. ATAK 5.7.0 doesn't ship a
   Java protobuf runtime (its TAK Protocol code is native), so there's no version to match.
@@ -711,7 +1039,7 @@ plugin build:                                Maven repo ──► app (no protoc
 - **Sources:** a sources jar is published too, including the generated code, so the IDE can show
   `CalcGrpc` and the messages from inside the plugin.
 
-- **`services/build.gradle`** holds the part that makes `.proto` files "just work":
+- **`services/calc-proto/build.gradle`** holds the part that makes `.proto` files "just work":
   ```groovy
   protobuf {
       protoc { artifact = "com.google.protobuf:protoc:3.25.9" }          // the protobuf compiler
@@ -726,39 +1054,49 @@ plugin build:                                Maven repo ──► app (no protoc
   ```
   Its dependencies are `api`, so they reach the plugin through the published library. Versions: gRPC
   1.84.0, and `protoc` 3.25.9, which matches the protobuf-javalite that gRPC 1.84 uses. It
-  compiles at Java 17, as TAK's plugin signing requires (the services are part of the APK).
+  compiles at Java 17: the plugin, which TAK's signing pipeline builds, uses this library.
+  `calc-services` doesn't go into the plugin, so it isn't tied to that pipeline (Part 6).
 - **`CalcService.java`:** see 1.5 and Part 4. It's a stand-in for your real service classes.
+- **`terrain/`** (`TerrainService`, `ElevationService`, `TileCache`, `TerrainLinkService`,
+  `TerrainProvider`) and its tests: see 2.6.
+- **`services-app/.../TakTerrain.java`:** the Binder channel to the TAK terrain service, for
+  the services' Elevation clients (2.6).
 - **`CalcServiceTest.java`** starts a **real** gRPC server and client *in memory* (gRPC's
   "in-process" transport) on your PC. It calls the service exactly as the plugin would, including
   the streams and cancelling. It's the fastest way to check service code.
-- **`app/build.gradle`** depends on `com.example:calc-services` and adds the two transports:
+- **`app/build.gradle`** depends on `com.example:calc-proto` and adds the two transports:
   - `grpc-binder`: talks to the on-device services;
   - `grpc-okhttp`: talks to remote services over the network.
 
   It also sets `minSdkVersion 24`, because grpc-binder needs Android 7.0 or newer.
-- **`LocalServiceHost.java`** is the Android service in `:svc`. `onCreate()` builds the gRPC
-  server (security policy plus services); `onBind()` returns its connection point;
-  `onDestroy()` stops it. Add one `.addService(...)` and one `.servicePolicy(...)` line per
-  service.
+- **`services-app/.../LocalServiceHost.java`** is the Android service in the services app.
+  `onCreate()` builds the gRPC server (security policy plus services); `onBind()` returns its
+  connection point; `onDestroy()` stops it. Add one `.addService(...)` and one
+  `.servicePolicy(...)` line per service.
 - **`AllowPackages.java`:** see 2.4. It's about 15 lines: it looks up the package name of the
-  app on the other end and checks it against a list.
-- **`GrpcChannels.java`:** `local(...)` builds a Binder channel to `LocalServiceHost`, and
+  app on the other end and checks it against a list. One copy in each APK.
+- **`TerrainProvider.java`:** see 2.6. Made and stopped with the local channel.
+- **`GrpcChannels.java`:** `local(...)` builds a Binder channel to the services app's
+  `LocalServiceHost` (`SERVICES_PACKAGE`, `SERVICES_HOST`), and
   `remote("host:port")` builds a network channel. Both deliver callbacks on the UI thread.
   `remote` uses `usePlaintext()` (no encryption); add TLS before using it beyond a lab network.
 - **`LocalServicesPlugin.java`** is the stock template plugin plus the demo pane:
-  - `channel()` picks the local or remote channel, and `calc()` returns a stub on it;
+  - `bindViews()` wires the action icons and the status strip (2.8.1);
+  - `channel()` picks the local or remote channel; `calc()` and `equipment()` return stubs on it;
   - `rangeBearing()` is a normal call; `optimiseRoute()` and `renderHeatmap()` are the
     streaming calls (Part 4), with `LongCall` and `cancelRunning()` for progress and cancelling;
-  - `onStop()` shuts the channel down.
+    `lineOfSight()` uses the terrain link (2.6);
+  - `channel()` also starts a `TerrainProvider` with each local channel;
+  - `onStop()` stops the terrain link and shuts the channel down.
 - **`proguard-gradle.txt`:** release builds of ATAK plugins rename classes. gRPC looks some of
   its own classes up by name, and protobuf-lite reads message fields by name, so both get keep
   rules.
 
 # Part 6: Plugging in the real services
 
-1. **Copy the `.proto` files** into `services/src/main/proto/`. If they `import` each other,
+1. **Copy the `.proto` files** into `services/calc-proto/src/main/proto/`. If they `import` each other,
    keep their folder structure, so that `import "common/types.proto";` finds
-   `src/main/proto/common/types.proto`.
+   `calc-proto/src/main/proto/common/types.proto`.
 2. **Build** (`./gradlew -p services compileJava`). Fix any errors in the `.proto` files
    themselves first. If you get `Import "google/protobuf/descriptor.proto" was not found`, move
    the file that defines the custom options into `src/main/proto-include/` (see 1.4).
@@ -768,7 +1106,8 @@ plugin build:                                Maven repo ──► app (no protoc
    If the services team builds and publishes this library from their own repo, these first
    steps happen on their side: you only set the version in `app/build.gradle`.
 3. **For on-device mode, copy the core service classes** (the ones that
-   `extend XxxGrpc.XxxImplBase`, and what they use) into `services/src/main/java/` as source. Then:
+   `extend XxxGrpc.XxxImplBase`, and what they use) into `services/calc-services/src/main/java/`
+   as source. Then:
    - **Remove Spring:** `@GrpcService`, `@Service`, `@Autowired`, `@Value`, and anything that
      imports `org.springframework`.
    - **Pass dependencies in through the constructor.** Where Spring used to inject things, the
@@ -776,25 +1115,33 @@ plugin build:                                Maven repo ──► app (no protoc
    - **Replace databases and other servers** with phone versions behind the same interface: in
      memory first, SQLite if data must survive restarts.
    - **Fix any full-protobuf-only code** (see 1.4); the compiler points to it.
-   - **Keep to Java 17** (no Java 21 features such as pattern-matching `switch` or
-     `List.getFirst()`), and avoid Java APIs Android 7.0 lacks (`java.awt`, `javax.imageio`,
-     `String.isBlank()`, `List.of()`).
-4. **Register each service** in `LocalServiceHost.onCreate()`:
+   - **Java version:** this code runs only in the services app, not the plugin, so it isn't held
+     to the plugin's Java 17 by TAK's pipeline. Raising `sourceCompatibility` in
+     `services/build.gradle` is up to you, but the *phone* decides which Java library APIs exist:
+     avoid ones the oldest supported Android lacks (`java.awt`, `javax.imageio`, and on Android 7
+     `String.isBlank()`, `List.of()`, `List.getFirst()`). calc-proto must stay at Java 17 (the
+     plugin uses it).
+   - **Need ground elevation?** Take an Elevation client in the constructor, as on the server;
+     in `LocalServiceHost`, pass one on `TakTerrain.channel(this)` (2.6).
+4. **Register each service** in `services-app/.../LocalServiceHost.onCreate()`:
    ```java
-   .servicePolicy(TracksGrpc.SERVICE_NAME, callers)
+   .servicePolicy(TracksGrpc.SERVICE_NAME, atak)
    .addService(new TracksService(new InMemoryTrackStore()))
    ```
 5. **Call it from the plugin:** `TracksGrpc.newStub(channel)`. Reuse the same channel; one
    channel serves every service on that server.
 6. **Write a PC test** by copying `CalcServiceTest`.
-7. **Delete the stand-ins:** `calc.proto`, `CalcService`, `Png`, `CalcServiceTest`, their
-   `LocalServiceHost` lines, and the demo buttons.
-8. **Rename the library:** change `group`, `artifactId` and `rootProject.name` (in
-   `services/settings.gradle`) from `com.example` / `calc-services` to your own, publish, and
-   update the dependency in `app/build.gradle`.
+7. **Delete the stand-ins:** `calc.proto`, `CalcService`, `Png`, `CalcServiceTest`,
+   their `LocalServiceHost` lines, and the Examples action. (The radios' stand-in is
+   `StandInRadios`, 4.5.)
+8. **Rename:** the libraries (`group` in `services/build.gradle`, the project names in
+   `services/settings.gradle`; keep them equal to the artifact names, which `includeBuild`
+   relies on) and the services app's `applicationId`, with `GrpcChannels.SERVICES_PACKAGE` to
+   match. Publish, and update the dependencies in `app/build.gradle` and
+   `services-app/build.gradle`.
 
 After that, every services change is: bump `version`, publish, update the version in
-`app/build.gradle`.
+`app/build.gradle`, and rebuild and reinstall the services app.
 
 **Signs a service shouldn't run on the phone yet** (leave it remote-only):
 - it needs another server (a database server, a message broker);
@@ -805,40 +1152,54 @@ After that, every services change is: bump `version`, publish, update the versio
 
 ```bash
 ./gradlew -p services test        # service tests on your PC
-./gradlew -p services publishToMavenLocal   # publish the services library for the plugin
+./gradlew -p services publishToMavenLocal   # publish calc-proto for the plugin
+./gradlew -p services-app installDebug      # build and install the local services app
 ./gradlew assembleCivDebug        # APK: app/build/outputs/apk/civ/debug/
 ./gradlew assembleCivRelease      # release APK - test this before fielding
 ```
 
 On a device:
 
-1. Install ATAK CIV 5.7.0 and the debug APK, and load the plugin from ATAK's plugin manager.
+1. Install ATAK CIV 5.7.0, the local services app (`installDebug` above, or
+   `adb install services-app/build/outputs/apk/debug/local-services-app-debug.apk`) and the
+   plugin's debug APK, and load the plugin from ATAK's plugin manager.
 2. Open the pane (toolbar button). "Run services on device" is ticked.
 3. Press the three calculation buttons. **Optimise route** and **Render heatmap** show a
    progress bar, then the result (the heatmap appears below the text). Press **Cancel
    calculation** part-way: the text shows `CANCELLED` and the service stops working.
-4. Check the second process and its log:
+4. Check the services app's process and the logs:
    ```bash
-   adb shell ps -A | grep ':svc'                 # appears after the first local call
-   adb logcat -s LocalServiceHost                # "local gRPC services started"
+   adb shell ps -A | grep com.example.localservices   # appears after the first local call
+   adb logcat -s LocalServiceHost TerrainService TerrainProvider   # "... started"
    ```
-5. Untick the box and enter a real server's `host:port` to run the same buttons remotely.
+5. With some elevation data loaded in ATAK, run **4. Line of sight**: it reports clear or blocked
+   between the self marker and the map centre. Force-stop the services app
+   (`adb shell am force-stop com.example.localservices`) and run it again: it still works, as it
+   doesn't use the services app. Kill `:terrain` instead (debug build: find its pid with
+   `adb shell ps -A | grep :terrain`, then
+   `adb shell run-as com.atakmap.android.localsvctemplate.plugin kill <pid>`): `TerrainProvider`
+   logs that it attaches again, and the next call works.
+6. Untick the box and enter a real server's `host:port` to run the same buttons remotely.
 
 **Debugging the service code:** in Android Studio, choose *Run → Attach Debugger to Android
-Process* and pick `com.atakmap.android.localsvctemplate.plugin:svc`. Breakpoints in
+Process* and pick `com.example.localservices`. Breakpoints in
 `CalcService` then work as usual.
 
 # Part 8: Troubleshooting
 
 | You see | Likely cause / fix |
 |---|---|
-| `Could not find com.example:calc-services:x.y.z` | That version hasn't been published where the plugin looks. Run `./gradlew -p services publishToMavenLocal`, or check the version in `app/build.gradle` matches `services/build.gradle` (Part 5). |
+| `Could not find com.example:calc-proto:x.y.z` | That version hasn't been published where the plugin looks. Run `./gradlew -p services publishToMavenLocal`, or check the version in `app/build.gradle` matches `services/build.gradle` (Part 5). |
 | Service changes don't show up in the plugin | The plugin uses the published library, not `services/` source. Bump the version and publish, or use `includeBuild('services')` while developing (Part 5). |
-| `PERMISSION_DENIED` on local calls | A security check refused the connection (2.4). For a non-CIV ATAK build, add its package name where `LocalServiceHost` creates `AllowPackages`. |
-| `UNAVAILABLE` or `DEADLINE_EXCEEDED` on local calls | The service didn't start. Check `adb logcat -s LocalServiceHost` for errors, and that the `<service>` entry is in `AndroidManifest.xml`. |
+| `PERMISSION_DENIED` on local calls | A security check refused the connection (2.4). For another ATAK build, add its package name to `ATAK_PACKAGES` in the services app's `LocalServiceHost`. If you renamed the services app, update `GrpcChannels.SERVICES_PACKAGE`. |
+| `UNAVAILABLE` or `DEADLINE_EXCEEDED` on local calls, and `LocalServiceHost` never logs | The services app isn't installed, or ATAK can't see it (2.3): check `VisibleToAtak` is in its manifest, and `adb shell dumpsys package queries` for ATAK. |
+| `UNAVAILABLE` or `DEADLINE_EXCEEDED` on local calls, and `LocalServiceHost` logs an error | The server didn't start: see the log. |
+| Elevation calls: `UNAVAILABLE: no terrain` | No plugin attached to the terrain link (2.6): ATAK or the plugin isn't running, or `TerrainProvider` can't reach `:terrain`. Check `adb logcat -s TerrainProvider`, and `GetStats().provider_attached`. |
+| Line of sight `NO_DATA`, or `has_data: false` everywhere | ATAK has no elevation data there. Load DTED/SRTM for the area; `GetStats` shows the no-data posts per grid. |
+| `RESOURCE_EXHAUSTED: the points span N tiles` | The call covers too much ground at that resolution (2.6). Use a larger `resolution_m`, or split it. |
+| Elevation calls slow the first time over an area | Each new tile is fetched from ATAK. `adb shell setprop log.tag.TerrainProvider DEBUG` logs each grid's time; `GetStats` shows `fetch_ms_mean`/`max`. |
 | `UNAVAILABLE` on remote calls | Wrong `host:port`, the server is down, or the network blocks the port. |
-| `UNIMPLEMENTED` | The service isn't registered (`addService` missing), or the plugin and the service were built from different `.proto` versions (check the `calc-services` version against the server's). |
-| `NoClassDefFoundError` in the `:svc` process | Service code used an ATAK class or an excluded library (2.2). |
+| `UNIMPLEMENTED` | The service isn't registered (`addService` missing), or the plugin and the service were built from different `.proto` versions (check the `calc-proto` version against the server's, or the installed services app's, 2.7). |
 | Works in debug, fails in release | A ProGuard keep rule is missing for a library that looks classes up by name; add it in `app/proguard-gradle.txt`. |
 | Build error in generated code or in a service class mentioning descriptors, `JsonFormat` or `Any` | Full-protobuf-only features (1.4). |
 | `RESOURCE_EXHAUSTED: ... larger than max` | A reply is over the channel's size limit. Raise `MAX_MESSAGE_BYTES` in `GrpcChannels` (4.3). |
@@ -876,13 +1237,17 @@ Process* and pick `com.atakmap.android.localsvctemplate.plugin:svc`. Breakpoints
 - **grpc-binder:** gRPC carried over Binder, used for the on-device services.
 - **grpc-okhttp:** gRPC carried over the network, used for remote services.
 - **Protobuf lite:** the smaller protobuf flavour recommended for Android (1.4).
-- **`:svc` process:** the separate process, outside ATAK, where the on-device services run.
+- **Local services app:** the separate APK (`services-app/`, `com.example.localservices`)
+  where the on-device services run, outside ATAK.
+- **Terrain link:** the long-lived call the plugin holds open into the local services, so they
+  can ask it for ATAK's elevation data (2.6).
 
 **Changes from the stock `samples/plugintemplate`:**
 - package renamed to `com.atakmap.android.localsvctemplate.plugin`;
 - `compileSdk 34` (36 fails to configure on this machine; 34 matches the other plugins here);
 - `minSdkVersion 24`;
-- `services` build added (standalone; publishes `com.example:calc-services`), and the plugin
-  depends on that published library;
+- `services` build added (standalone; publishes `com.example:calc-proto` and
+  `com.example:calc-services`), and the plugin depends on the published `calc-proto`;
+- `services-app` added: the local services as their own APK;
 - `testImplementation junit` added (the stock template's own test doesn't compile without it);
 - gRPC and protobuf keep rules added to `app/proguard-gradle.txt`.

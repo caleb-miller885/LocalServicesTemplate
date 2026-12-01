@@ -1,9 +1,8 @@
 
 package com.atakmap.android.localsvctemplate.plugin;
 
+import android.app.AlertDialog;
 import android.content.Context;
-import android.content.SharedPreferences;
-import android.preference.PreferenceManager;
 import android.view.View;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -12,20 +11,24 @@ import com.atak.plugins.impl.PluginContextProvider;
 import com.atak.plugins.impl.PluginLayoutInflater;
 import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageDialog;
 import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageMap;
+import com.atakmap.android.localsvctemplate.plugin.equipment.EquipmentDialog;
 import com.atakmap.android.localsvctemplate.plugin.landing.LandingPane;
+import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainProvider;
 import com.atakmap.android.localsvctemplate.plugin.model.DetailsProvider;
 import com.atakmap.android.localsvctemplate.plugin.model.NodeDto;
 import com.atakmap.android.localsvctemplate.plugin.model.Registry;
 import com.atakmap.android.localsvctemplate.plugin.model.WaypointDto;
+import com.atakmap.android.localsvctemplate.plugin.model.ZoneDto;
+import com.atakmap.android.localsvctemplate.plugin.zones.ZoneTool;
 import com.atakmap.android.localsvctemplate.plugin.zones.ZoneToolbar;
-import com.atakmap.android.localsvctemplate.plugin.zones.AoZoneTool;
-import com.atakmap.android.localsvctemplate.plugin.zones.ExclusionZoneTool;
 import com.atakmap.android.maps.MapEvent;
 import com.atakmap.android.maps.MapEventDispatcher;
 import com.atakmap.android.maps.MapGroup;
 import com.atakmap.android.maps.MapItem;
 import com.atakmap.android.maps.MapView;
 import com.atakmap.android.maps.Marker;
+import com.atakmap.android.preference.AtakPreferences;
+import com.atakmap.app.SettingsActivity;
 import com.atakmap.app.preferences.ToolsPreferenceFragment;
 import com.atakmap.coremap.maps.coords.GeoBounds;
 import com.atakmap.coremap.maps.coords.GeoPoint;
@@ -40,9 +43,13 @@ import com.example.calc.proto.RangeBearingRequest;
 import com.example.calc.proto.RangeBearingResult;
 import com.example.calc.proto.RenderHeatmapRequest;
 import com.example.calc.proto.RenderHeatmapUpdate;
+import com.example.elevation.proto.ElevationGrpc;
+import com.example.elevation.proto.LosRequest;
+import com.example.elevation.proto.LosResponse;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
@@ -69,12 +76,11 @@ public class LocalServicesPlugin implements IPlugin {
     Context pluginContext;
     IHostUIService uiService;
     ToolbarItem toolbarItem;
-    ToolbarItem zonesToolbarItem;
     Pane templatePane;
 
     // The two zone tools and the toolbar that holds them (zones/).
-    private ExclusionZoneTool exclusionTool;
-    private AoZoneTool aoTool;
+    private ZoneTool exclusionTool;
+    private ZoneTool aoTool;
     private ZoneToolbar zoneToolbar;
 
     // Every node, waypoint and zone (model/), the details-page section that shows them, and the
@@ -85,7 +91,7 @@ public class LocalServicesPlugin implements IPlugin {
     private MapGroup waypointGroup;
 
     // One listener feeds the registry. A node, waypoint or zone is recognised by its flag
-    // (NodeDto.KEY_IS_NODE, WaypointDto.KEY_IS_WAYPOINT, the zone tools' keys); anything else is
+    // (NodeDto.KEY_IS_NODE, WaypointDto.KEY_IS_WAYPOINT, ZoneDto.Kind's keys); anything else is
     // ignored. The zone tools tag a shape and then refresh it, so ITEM_REFRESH is what files a new
     // zone; a node feed that changes a marker's status refreshes it the same way.
     // This is the only thing that adds or removes Registry entries. Nodes from CoT (PLI, the self
@@ -105,6 +111,7 @@ public class LocalServicesPlugin implements IPlugin {
             this.landing.refresh();   // the registry tells nobody; whoever changes it redraws
     };
 
+    private View statusStrip;   // under the action icons: output and progress
     private TextView output;
     private ProgressBar progressBar;
     private LandingPane landing;
@@ -115,6 +122,10 @@ public class LocalServicesPlugin implements IPlugin {
     // The current connection, and which address it is for ("local" or "host:port").
     private ManagedChannel channel;
     private String channelAddress;
+    // The TAK terrain service (":terrain" process): the Elevation service backed by ATAK's
+    // data, for the local services app and the plugin. Up from onStart to onStop.
+    private ManagedChannel terrainChannel;
+    private TerrainProvider terrain;   // feeds it ATAK's heights
 
     // The long calculation in progress, so Cancel can stop it (null when none is running).
     private ClientCallStreamObserver<?> running;
@@ -149,29 +160,14 @@ public class LocalServicesPlugin implements IPlugin {
                     }
                 }).setIdentifier(pluginContext.getPackageName())
                 .build();
-
-        // A second button: opens the zone toolbar, like ATAK's drawing button opens its toolbar.
-        zonesToolbarItem = new ToolbarItem.Builder(
-                pluginContext.getString(R.string.zone_toolbar),
-                MarshalManager.marshal(
-                        pluginContext.getDrawable(R.drawable.ic_zone_toolbar),
-                        android.graphics.drawable.Drawable.class,
-                        gov.tak.api.commons.graphics.Bitmap.class))
-                .setListener(new ToolbarItemAdapter() {
-                    @Override
-                    public void onClick(ToolbarItem item) {
-                        ZoneToolbar.toggle();
-                    }
-                }).setIdentifier(pluginContext.getPackageName() + ".zones")
-                .build();
     }
 
     @Override
     public void onStart() {
         MapView mv = MapView.getMapView();
-        exclusionTool = new ExclusionZoneTool(mv);
+        exclusionTool = new ZoneTool(mv, ZoneDto.Kind.EXCLUSION);
         exclusionTool.register();
-        aoTool = new AoZoneTool(mv);
+        aoTool = new ZoneTool(mv, ZoneDto.Kind.AO);
         aoTool.register();
         zoneToolbar = new ZoneToolbar(pluginContext, mv, exclusionTool, aoTool);
         for (String type : ITEM_EVENTS)
@@ -180,7 +176,7 @@ public class LocalServicesPlugin implements IPlugin {
         // nodes, waypoints and zones already on the map (e.g. zones saved from an earlier session,
         // or the self marker): they were added before the listener, so it missed their ITEM_ADDED
         for (String key : new String[] { NodeDto.KEY_IS_NODE, WaypointDto.KEY_IS_WAYPOINT,
-                ExclusionZoneTool.KEY_IS_EXCLUSION, AoZoneTool.KEY_IS_AO })
+                ZoneDto.Kind.EXCLUSION.key, ZoneDto.Kind.AO.key })
             for (MapItem item : mv.getRootGroup().deepFindItems(key, "true"))
                 registry.onItem(item);
         detailsProvider = new DetailsProvider(mv.getContext(), registry);
@@ -189,12 +185,17 @@ public class LocalServicesPlugin implements IPlugin {
         // run that ended without onStop (restart, crash)
         coverage = new CoverageMap(mv);
 
+        // The TAK terrain service, and ATAK's heights into it. Started now, not on first use: the
+        // local services app may call it any time, for any service that needs elevation.
+        terrainChannel = GrpcChannels.terrain(pluginContext, mv.getContext());
+        terrain = new TerrainProvider(terrainChannel);
+        terrain.start();
+
         // the plugin is starting, add the buttons to the toolbar
         if (uiService == null)
             return;
 
         uiService.addToolbarItem(toolbarItem);
-        uiService.addToolbarItem(zonesToolbarItem);
 
         // the plugin's settings under ATAK's Settings > Tool Preferences
         ToolsPreferenceFragment.register(new ToolsPreferenceFragment.ToolPreference(
@@ -207,9 +208,17 @@ public class LocalServicesPlugin implements IPlugin {
     @Override
     public void onStop() {
         ToolsPreferenceFragment.unregister(LocalServicesPreferenceFragment.KEY);
-        // Closes the connection. For the local services this also lets Android stop the :svc
-        // process.
+        // Closes the connections. For the local services this also lets Android stop the local
+        // services app, and the terrain service once nothing else is bound to it.
         cancelRunning();
+        if (terrain != null) {
+            terrain.stop();
+            terrain = null;
+        }
+        if (terrainChannel != null) {
+            terrainChannel.shutdownNow();
+            terrainChannel = null;
+        }
         if (channel != null) {
             channel.shutdownNow();
             channel = null;
@@ -240,7 +249,6 @@ public class LocalServicesPlugin implements IPlugin {
             return;
 
         uiService.removeToolbarItem(toolbarItem);
-        uiService.removeToolbarItem(zonesToolbarItem);
     }
 
     private void showPane() {
@@ -267,55 +275,64 @@ public class LocalServicesPlugin implements IPlugin {
         }
     }
 
-    // ---- demo UI: the same gRPC calls against the on-device services or a remote server -------
-
-    private void bindViews(View view) {
-        bindToolbar(view);
-        landing = new LandingPane(pluginContext, view.findViewById(R.id.picture_page), registry);
-        view.findViewById(R.id.btn_draw_zones).setOnClickListener(v -> ZoneToolbar.open());
-        addSampleNodes();   // the map listener files them, which updates the landing pane
-
-        output = view.findViewById(R.id.output);
-        progressBar = view.findViewById(R.id.progress);
-
-        view.findViewById(R.id.btn_range).setOnClickListener(v -> rangeBearing());
-        view.findViewById(R.id.btn_optimise).setOnClickListener(v -> optimiseRoute());
-        view.findViewById(R.id.btn_render).setOnClickListener(v -> renderHeatmap());
-        view.findViewById(R.id.btn_coverage_dialog).setOnClickListener(v ->
-                CoverageDialog.show(MapView.getMapView(), new ArrayList<>(registry.nodes())));
-        view.findViewById(R.id.btn_cancel).setOnClickListener(v -> cancelRunning());
-    }
+    // ---- the pane: action icons along the top, the status strip, the lists ----------------------
 
     /**
-     * The icon toolbar along the top: one page showing at a time, the Picture page first. Icons
-     * without a page yet share a placeholder; give one a page by adding it to the layout and
-     * putting its id in pages[] here.
+     * One pane. Each icon along the top opens something and leaves the pane as it is: a toolbar
+     * on the map (like ATAK's drawing button) or a dialog. A new action is one more ImageButton in
+     * main_layout.xml and one line here.
      */
-    private void bindToolbar(View view) {
-        int[] tabIds = { R.id.tab_picture, R.id.tab_services, R.id.tab_layers,
-                R.id.tab_alerts, R.id.tab_log, R.id.tab_settings };
-        View placeholder = view.findViewById(R.id.placeholder_page);
-        View[] pages = { view.findViewById(R.id.picture_page), view.findViewById(R.id.services_page),
-                placeholder, placeholder, placeholder, placeholder };
-        View[] tabs = new View[tabIds.length];
-        for (int i = 0; i < tabIds.length; i++)
-            tabs[i] = view.findViewById(tabIds[i]);
+    private void bindViews(View view) {
+        MapView mv = MapView.getMapView();
+        view.findViewById(R.id.action_zones).setOnClickListener(v -> ZoneToolbar.toggle());
+        view.findViewById(R.id.action_coverage).setOnClickListener(v ->
+                CoverageDialog.show(mv, registry.selectedNodes(), this::renderCoverage));
+        view.findViewById(R.id.action_examples).setOnClickListener(v -> showExamples());
+        view.findViewById(R.id.action_settings).setOnClickListener(v ->
+                SettingsActivity.start(LocalServicesPreferenceFragment.KEY, null));
 
-        for (int i = 0; i < tabs.length; i++) {
-            final int shown = i;
-            tabs[i].setOnClickListener(v -> {
-                for (int j = 0; j < tabs.length; j++) {
-                    tabs[j].setSelected(j == shown);
-                    tabs[j].setAlpha(j == shown ? 1f : 0.5f);
-                    pages[j].setVisibility(View.GONE);
-                }
-                pages[shown].setVisibility(View.VISIBLE);
-                if (pages[shown] == placeholder)
-                    ((TextView) placeholder).setText(pluginContext.getString(
-                            R.string.placeholder_page, tabs[shown].getContentDescription()));
-            });
-        }
-        tabs[0].performClick();
+        statusStrip = view.findViewById(R.id.status_strip);
+        output = view.findViewById(R.id.output);
+        progressBar = view.findViewById(R.id.progress);
+        // the cross: cancel the call running, or (when none is) put the strip away
+        view.findViewById(R.id.status_close).setOnClickListener(v -> {
+            if (running != null)
+                cancelRunning();
+            else
+                statusStrip.setVisibility(View.GONE);
+        });
+
+        landing = new LandingPane(pluginContext, view.findViewById(R.id.picture_page), registry,
+                node -> EquipmentDialog.show(mv.getContext(), pluginContext, node));
+        addSampleNodes();   // the map listener files them, which updates the landing pane
+    }
+
+    /** The calculation examples (calc.proto), as a list to pick from. */
+    private void showExamples() {
+        String[] names = { pluginContext.getString(R.string.range_bearing),
+                pluginContext.getString(R.string.optimise_route),
+                pluginContext.getString(R.string.render_heatmap),
+                pluginContext.getString(R.string.line_of_sight) };
+        new AlertDialog.Builder(MapView.getMapView().getContext())
+                .setTitle(pluginContext.getString(R.string.calc_examples))
+                .setItems(names, (d, which) -> {
+                    if (which == 0)
+                        rangeBearing();
+                    else if (which == 1)
+                        optimiseRoute();
+                    else if (which == 2)
+                        renderHeatmap();
+                    else
+                        lineOfSight();
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    /** Puts a line in the status strip, showing the strip if it's put away. */
+    private void show(String text) {
+        output.setText(text);
+        statusStrip.setVisibility(View.VISIBLE);
     }
 
     // ---- landing page lists ----------------------------------------------------------------
@@ -329,13 +346,18 @@ public class LocalServicesPlugin implements IPlugin {
         MapView mv = MapView.getMapView();
         nodeGroup = mv.getRootGroup().addGroup("Nodes");
         GeoPoint c = mv.getCenterPoint().get();
-        addNode("RF-03 ridge", offset(c, 0.020, -0.015), "OFFLINE", "Relay kit A");
-        addNode("AC-02 culvert", offset(c, -0.012, 0.008), "SILENT", "Acoustic picket");
-        addNode("RF-01 hill 212", offset(c, 0.005, 0.010), "ONLINE", "Relay kit B");
-        addNode("EO-01 tower", offset(c, -0.004, -0.006), "ONLINE", "EO mast");
+        addNode("RF-03 ridge", offset(c, 0.020, -0.015), "OFFLINE", "Relay kit A",
+                "rf03-vhf-radio", "rf03-mesh-radio", "rf03-gps");
+        addNode("AC-02 culvert", offset(c, -0.012, 0.008), "SILENT", "Acoustic picket",
+                "ac02-mesh-radio", "ac02-geophone", "ac02-battery");
+        addNode("RF-01 hill 212", offset(c, 0.005, 0.010), "ONLINE", "Relay kit B",
+                "rf01-vhf-radio-a", "rf01-vhf-radio-b", "rf01-mesh-radio");
+        addNode("EO-01 tower", offset(c, -0.004, -0.006), "ONLINE", "EO mast");   // no equipment
     }
 
-    private void addNode(String name, GeoPoint point, String status, String profile) {
+    /** @param equipment the ids of what's fitted; the equipment service says which are radios */
+    private void addNode(String name, GeoPoint point, String status, String profile,
+            String... equipment) {
         Marker m = new Marker(point, "localsvctemplate.node." + name.replace(' ', '-'));
         m.setType("a-f-G-U-C");
         m.setTitle(name);
@@ -344,6 +366,7 @@ public class LocalServicesPlugin implements IPlugin {
         m.setMetaString(NodeDto.KEY_IS_NODE, "true");
         m.setMetaString(NodeDto.KEY_PROFILE, profile);
         m.setMetaString(NodeDto.KEY_STATUS, status);
+        m.setMetaStringArrayList(NodeDto.KEY_EQUIPMENT, new ArrayList<>(Arrays.asList(equipment)));
         nodeGroup.addItem(m);
     }
 
@@ -379,17 +402,16 @@ public class LocalServicesPlugin implements IPlugin {
      */
     private ManagedChannel channel() {
         // from the plugin's settings (LocalServicesPreferenceFragment), read on every call
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(
-                MapView.getMapView().getContext());
-        String address = prefs.getBoolean(LocalServicesPreferenceFragment.LOCAL, true) ? "local"
-                : prefs.getString(LocalServicesPreferenceFragment.REMOTE,
+        AtakPreferences prefs = AtakPreferences.getInstance(MapView.getMapView().getContext());
+        String address = prefs.get(LocalServicesPreferenceFragment.LOCAL, true) ? "local"
+                : prefs.get(LocalServicesPreferenceFragment.REMOTE,
                         pluginContext.getString(R.string.remote_address_default)).trim();
         if (!address.equals(channelAddress)) {
             cancelRunning();
             if (channel != null)
                 channel.shutdownNow();
             channel = address.equals("local")
-                    ? GrpcChannels.local(pluginContext, MapView.getMapView().getContext())
+                    ? GrpcChannels.local(MapView.getMapView().getContext())
                     : GrpcChannels.remote(address);
             channelAddress = address;
         }
@@ -421,18 +443,74 @@ public class LocalServicesPlugin implements IPlugin {
                 .setTo(latLon(to))
                 .build();
 
-        output.setText("range/bearing self -> map centre...");
+        show("range/bearing self -> map centre...");
         calc().withWaitForReady().withDeadlineAfter(5, TimeUnit.SECONDS)
                 .rangeBearing(request, new StreamObserver<RangeBearingResult>() {
                     @Override
                     public void onNext(RangeBearingResult reply) {
-                        output.setText(String.format(Locale.US, "range/bearing -> %.0f m at %.1f\u00b0",
+                        show(String.format(Locale.US, "range/bearing -> %.0f m at %.1f\u00b0",
                                 reply.getRangeM(), reply.getBearingDeg()));
                     }
 
                     @Override
                     public void onError(Throwable t) {
                         showError("range/bearing", t);
+                    }
+
+                    @Override
+                    public void onCompleted() {
+                    }
+                });
+    }
+
+    /**
+     * Line of sight, self -> map centre (elevation.proto), from the TAK terrain service: on this
+     * device, from ATAK's elevation data, whatever the local/remote setting. The local services
+     * app's services call the same service the same way.
+     */
+    private void lineOfSight() {
+        MapView mapView = MapView.getMapView();
+        Marker self = mapView.getSelfMarker();
+        GeoPoint from = self != null && self.getPoint().isValid() ? self.getPoint()
+                : mapView.getCenterPoint().get();
+        GeoPoint to = mapView.getCenterPoint().get();
+        LosRequest request = LosRequest.newBuilder()
+                .setFrom(com.example.elevation.proto.LatLon.newBuilder()
+                        .setLat(from.getLatitude()).setLon(from.getLongitude()))
+                .setTo(com.example.elevation.proto.LatLon.newBuilder()
+                        .setLat(to.getLatitude()).setLon(to.getLongitude()))
+                .setFromHeightM(2)      // eye height, above the ground (AGL, the default)
+                .setToHeightM(2)
+                .build();
+
+        show("line of sight self -> map centre...");
+        ElevationGrpc.newStub(terrainChannel).withWaitForReady().withDeadlineAfter(20, TimeUnit.SECONDS)
+                .getLineOfSight(request, new StreamObserver<LosResponse>() {
+                    @Override
+                    public void onNext(LosResponse r) {
+                        String text;
+                        switch (r.getResult()) {
+                            case VISIBLE:
+                                text = String.format(Locale.US,
+                                        "line of sight -> clear over %.0f m (lowest %.1f m above ground)",
+                                        r.getDistanceM(), r.getMinClearanceM());
+                                break;
+                            case BLOCKED:
+                                text = String.format(Locale.US, "line of sight -> blocked %.0f m along %.0f m",
+                                        r.getIntersectionDistanceM(), r.getDistanceM());
+                                break;
+                            default:
+                                text = "line of sight -> no elevation data at one end";
+                        }
+                        if (r.getNoDataCount() > 0)
+                            text += String.format(Locale.US, " (%d of %d samples had no elevation data)",
+                                    r.getNoDataCount(), r.getSamples());
+                        show(text);
+                    }
+
+                    @Override
+                    public void onError(Throwable t) {
+                        showError("line of sight", t);
                     }
 
                     @Override
@@ -470,7 +548,7 @@ public class LocalServicesPlugin implements IPlugin {
                         } else if (update.hasResult()) {
                             OptimiseRouteResult r = update.getResult();
                             placeWaypoints(request.getPointsList(), r);
-                            output.setText(String.format(Locale.US,
+                            show(String.format(Locale.US,
                                     "optimise route -> %.0f m (was %.0f m)\norder: %s",
                                     r.getLengthM(), r.getInitialLengthM(), r.getOrderList()));
                         }
@@ -489,15 +567,34 @@ public class LocalServicesPlugin implements IPlugin {
         GeoPoint centre = MapView.getMapView().getCenterPoint().get();
         double dLat = 5000 / 111_320.0;
         double dLon = dLat / Math.cos(Math.toRadians(centre.getLatitude()));
-        RenderHeatmapRequest request = RenderHeatmapRequest.newBuilder()
+        render(heatmapRequest(new GeoBounds(centre.getLatitude() + dLat, centre.getLongitude() - dLon,
+                centre.getLatitude() - dLat, centre.getLongitude() + dLon)).build());
+    }
+
+    /**
+     * The coverage dialog's Generate: the same call, over the dialog's area, with the ticked
+     * nodes as the transmitters and the dialog's frequency and range.
+     */
+    private void renderCoverage(List<NodeDto> nodes, double freqMhz, double rangeM, GeoBounds area) {
+        RenderHeatmapRequest.Builder request = heatmapRequest(area)
+                .setFrequencyMhz(freqMhz)
+                .setRangeM(rangeM);
+        for (NodeDto n : nodes)
+            request.addSites(latLon(n.marker.getPoint()));
+        render(request.build());
+    }
+
+    private static RenderHeatmapRequest.Builder heatmapRequest(GeoBounds area) {
+        return RenderHeatmapRequest.newBuilder()
                 .setWidth(1024).setHeight(1024)
                 .setSeed(System.currentTimeMillis())
-                .setSimulateMs(50)
+                .setSimulateMs(50)   // demo only
                 .setBounds(com.example.calc.proto.GeoBounds.newBuilder()
-                        .setNorth(centre.getLatitude() + dLat).setSouth(centre.getLatitude() - dLat)
-                        .setEast(centre.getLongitude() + dLon).setWest(centre.getLongitude() - dLon))
-                .build();
+                        .setNorth(area.getNorth()).setSouth(area.getSouth())
+                        .setEast(area.getEast()).setWest(area.getWest()));
+    }
 
+    private void render(RenderHeatmapRequest request) {
         startLong("render heatmap...");
         calc().withWaitForReady().withDeadlineAfter(5, TimeUnit.MINUTES)
                 .renderHeatmap(request, new LongCall<RenderHeatmapRequest, RenderHeatmapUpdate>("render heatmap") {
@@ -509,7 +606,7 @@ public class LocalServicesPlugin implements IPlugin {
                             HeatmapImage r = update.getResult();
                             byte[] file = r.getData().toByteArray();
                             showCoverage(file, r.getBounds());
-                            output.setText(String.format(Locale.US, "render heatmap -> %dx%d %s, %d KB, on the map",
+                            show(String.format(Locale.US, "render heatmap -> %dx%d %s, %d KB, on the map",
                                     r.getWidth(), r.getHeight(), r.getMimeType(), file.length / 1024));
                         }
                     }
@@ -528,7 +625,7 @@ public class LocalServicesPlugin implements IPlugin {
         try {
             coverage.show(png, new GeoBounds(b.getNorth(), b.getWest(), b.getSouth(), b.getEast()));
         } catch (IOException e) {
-            output.setText("coverage map failed: " + e.getMessage());
+            show("coverage map failed: " + e.getMessage());
         }
     }
 
@@ -573,14 +670,14 @@ public class LocalServicesPlugin implements IPlugin {
 
     private void startLong(String label) {
         cancelRunning();   // one long calculation at a time in this demo
-        output.setText(label);
+        show(label);
         progressBar.setProgress(0);
         progressBar.setVisibility(View.VISIBLE);
     }
 
     private void showProgress(Progress p) {
         progressBar.setProgress((int) Math.round(p.getFraction() * 100));
-        output.setText(String.format(Locale.US, "%.0f%%  %s", p.getFraction() * 100, p.getMessage()));
+        show(String.format(Locale.US, "%.0f%%  %s", p.getFraction() * 100, p.getMessage()));
     }
 
     /** Cancels the call; its observer then gets onError(CANCELLED). */
@@ -597,7 +694,7 @@ public class LocalServicesPlugin implements IPlugin {
      *  description. */
     private void showError(String label, Throwable t) {
         Status status = Status.fromThrowable(t);
-        output.setText(label + " failed: " + status.getCode()
+        show(label + " failed: " + status.getCode()
                 + (status.getDescription() == null ? "" : " - " + status.getDescription()));
     }
 }

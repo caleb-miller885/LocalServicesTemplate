@@ -24,7 +24,6 @@ import com.atakmap.android.maps.Shape;
 import com.atakmap.android.toolbar.ToolManagerBroadcastReceiver;
 import com.atakmap.android.util.ATAKUtilities;
 import com.atakmap.android.util.AfterTextChangedWatcher;
-import com.atakmap.coremap.log.Log;
 import com.atakmap.coremap.maps.coords.GeoBounds;
 import com.atakmap.coremap.maps.coords.GeoPoint;
 
@@ -39,11 +38,11 @@ import java.util.UUID;
  * radius around it). It is drawn on the map as a dashed outline behind the dialog and follows
  * the range as it is typed. "Change area" opens ATAK's own Select Area tool (the one map
  * downloads use: rectangle, free-form, lasso, or tap an existing shape such as an AO), then the
- * dialog comes back with that area. Generate sends the request.
+ * dialog comes back with that area. Generate hands the values to {@link Generate}, which sends
+ * the request.
  */
 public class CoverageDialog {
 
-    private static final String TAG = "CoverageDialog";
     private static final String ACTION_AREA_PICKED = "com.atakmap.android.localsvctemplate.COVERAGE_AREA";
 
     private static final double DEFAULT_FREQ_MHZ = 433;
@@ -52,22 +51,31 @@ public class CoverageDialog {
 
     private final MapView mapView;
     private final List<NodeDto> nodes;
+    private final Generate onGenerate;
     private double freqMhz = DEFAULT_FREQ_MHZ;
     private double rangeM = DEFAULT_RANGE_M;
     private GeoBounds customArea;   // null: fit to the nodes
     private Polyline preview;
 
-    public static void show(MapView mapView, List<NodeDto> nodes) {
-        if (nodes.isEmpty()) {
-            Toast.makeText(mapView.getContext(), "Select at least one node", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        new CoverageDialog(mapView, nodes).open();
+    /** What Generate does with the dialog's values: send the coverage request. */
+    public interface Generate {
+        void generate(List<NodeDto> nodes, double freqMhz, double rangeM, GeoBounds area);
     }
 
-    private CoverageDialog(MapView mapView, List<NodeDto> nodes) {
+    /** @param nodes the nodes ticked in the node list */
+    public static void show(MapView mapView, List<NodeDto> nodes, Generate onGenerate) {
+        if (nodes.isEmpty()) {
+            Toast.makeText(mapView.getContext(), "Tick at least one node in the node list",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new CoverageDialog(mapView, nodes, onGenerate).open();
+    }
+
+    private CoverageDialog(MapView mapView, List<NodeDto> nodes, Generate onGenerate) {
         this.mapView = mapView;
         this.nodes = nodes;
+        this.onGenerate = onGenerate;
     }
 
     private void open() {
@@ -107,7 +115,7 @@ public class CoverageDialog {
                 .setPositiveButton("Generate", (d, w) -> {
                     freqMhz = parse(freq, freqMhz);
                     removePreview();
-                    buildCoverageRequest(nodes, freqMhz, rangeM, area());
+                    onGenerate.generate(nodes, freqMhz, rangeM, area());
                 })
                 .setNeutralButton("Change area", (d, w) -> {
                     freqMhz = parse(freq, freqMhz);
@@ -116,19 +124,6 @@ public class CoverageDialog {
                 .setNegativeButton("Cancel", (d, w) -> removePreview())
                 .setOnCancelListener(d -> removePreview())
                 .show();
-    }
-
-    /**
-     * Example only: in the real plugin this builds the request and sends it.
-     * One node: a radius of rangeM around it. Several: a coverage map over the area.
-     */
-    private void buildCoverageRequest(List<NodeDto> nodes, double freqMhz, double rangeM, GeoBounds area) {
-        String msg = String.format(Locale.US,
-                "Coverage request: %d node(s), %.3f MHz, %.0f m, LL %.5f,%.5f UR %.5f,%.5f",
-                nodes.size(), freqMhz, rangeM,
-                area.getSouth(), area.getWest(), area.getNorth(), area.getEast());
-        Log.d(TAG, msg);
-        Toast.makeText(mapView.getContext(), msg, Toast.LENGTH_LONG).show();
     }
 
     // ---- the area ------------------------------------------------------------------------------

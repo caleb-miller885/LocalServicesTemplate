@@ -13,12 +13,15 @@ import com.atakmap.android.importexport.Importer;
 import com.atakmap.android.importexport.ImporterManager;
 import com.atakmap.android.ipc.AtakBroadcast;
 import com.atakmap.android.layers.LayersManagerBroadcastReceiver;
+import com.atakmap.android.maps.MapActivity;
+import com.atakmap.android.maps.MapComponent;
 import com.atakmap.android.maps.MapView;
 import com.atakmap.coremap.filesystem.FileSystemUtils;
 import com.atakmap.coremap.io.IOProviderFactory;
 import com.atakmap.coremap.log.Log;
 import com.atakmap.coremap.maps.coords.GeoBounds;
 import com.atakmap.coremap.maps.coords.GeoPoint;
+import com.atakmap.map.layer.raster.RasterLayer2;
 
 import java.io.File;
 import java.io.IOException;
@@ -48,14 +51,22 @@ import java.util.zip.ZipOutputStream;
  * <p>No ghosts: ATAK keeps imported overlays in its GRG database across restarts, and a restart
  * or crash never calls {@link #dispose()}. So every KMZ in our folder is a coverage overlay, and
  * {@link #remove()} deletes them all - on start, before each new map, and on stop.
+ *
+ * <p>Transparency carries over: a new map starts at the transparency the user last set on the
+ * one it replaces (ATAK's radial slider). ATAK keeps that value in its GRG raster layer, by
+ * dataset name - for a KMZ, the file name - and only reads it when drawing. So the old map's
+ * value is read before it is deleted, and set under the new map's name before it is imported.
+ * It isn't kept across restarts.
  */
 public final class CoverageMap {
 
     private static final String TAG = "CoverageMap";
     private static final String FOLDER = "tools/localsvctemplate";
 
+    private final MapView mapView;
     private final CoverageLegend legend;
     private String current;   // the KMZ name on the map, null if none
+    private float transparency = 1f;   // 1 = opaque; the last map's, from ATAK's slider
 
     // The user deleted the overlay from its radial or Overlay Manager: the scale goes too.
     private final BroadcastReceiver deleted = new BroadcastReceiver() {
@@ -63,6 +74,7 @@ public final class CoverageMap {
         public void onReceive(Context context, Intent intent) {
             String uri = intent.getStringExtra(ImportReceiver.EXTRA_URI);
             if (current != null && uri != null && uri.contains(current)) {
+                rememberTransparency();
                 current = null;
                 legend.setVisible(false);
             }
@@ -70,6 +82,7 @@ public final class CoverageMap {
     };
 
     public CoverageMap(MapView mapView) {
+        this.mapView = mapView;
         legend = new CoverageLegend(mapView);
         setScale(-50, -100);
         AtakBroadcast.DocumentedIntentFilter filter = new AtakBroadcast.DocumentedIntentFilter();
@@ -95,10 +108,14 @@ public final class CoverageMap {
 
     /** Shows a PNG covering the bounds, replacing any coverage shown. */
     public void show(byte[] png, GeoBounds bounds) throws IOException {
+        rememberTransparency();
         remove();
         // a new name each time, so ATAK's renderer never reuses the last image
         current = "Coverage_" + System.currentTimeMillis();
         File kmz = writeKmz(current, png, bounds);
+        RasterLayer2 layer = grgLayer();
+        if (layer != null)   // set before the import, so the first frame drawn already has it
+            layer.setTransparency(kmz.getName(), transparency);
 
         // ATAK imports it on its own import threads
         Intent i = new Intent(ImportExportMapComponent.ACTION_IMPORT_DATA);
@@ -150,6 +167,21 @@ public final class CoverageMap {
         AtakBroadcast.getInstance().unregisterReceiver(deleted);
         remove();
         legend.dispose();
+    }
+
+    /** Keeps the transparency of the map shown, as the user left it, for the next one. */
+    private void rememberTransparency() {
+        RasterLayer2 layer = grgLayer();
+        if (current != null && layer != null)
+            transparency = layer.getTransparency(current + ".kmz");
+    }
+
+    /** ATAK's layer for image overlays (GRGs), which holds each one's transparency. */
+    private RasterLayer2 grgLayer() {
+        if (!(mapView.getContext() instanceof MapActivity))
+            return null;
+        MapComponent grg = ((MapActivity) mapView.getContext()).getMapComponent(GRGMapComponent.class);
+        return grg instanceof GRGMapComponent ? ((GRGMapComponent) grg).getLayer() : null;
     }
 
     /** A KMZ is a zip: doc.kml, plus the image it refers to. */

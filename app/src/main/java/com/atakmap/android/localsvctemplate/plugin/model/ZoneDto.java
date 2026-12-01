@@ -1,7 +1,5 @@
 package com.atakmap.android.localsvctemplate.plugin.model;
 
-import com.atakmap.android.localsvctemplate.plugin.zones.AoZoneTool;
-import com.atakmap.android.localsvctemplate.plugin.zones.ExclusionZoneTool;
 import com.atakmap.android.maps.MapItem;
 import com.atakmap.android.maps.Shape;
 
@@ -11,7 +9,21 @@ import java.util.List;
 /** A drawn zone: its shape on the map, what kind it is, and the nodes assigned to it. */
 public class ZoneDto {
 
-    public enum Kind { AO, EXCLUSION }
+    /** The kinds of zone, each with the flag the zone tool puts on its shapes, and its look. */
+    public enum Kind {
+        AO("localsvctemplate.isAo", "AO", 0xFF43A047),
+        EXCLUSION("localsvctemplate.isExclusion", "Exclusion zone", 0xFFE53935);
+
+        public final String key;      // meta key on the shape: "true" for a zone of this kind
+        public final String title;    // the shape's title: "AO 1", "Exclusion zone 2"...
+        public final int colour;
+
+        Kind(String key, String title, int colour) {
+            this.key = key;
+            this.title = title;
+            this.colour = colour;
+        }
+    }
 
     public final Shape shape;
     public final Kind kind;
@@ -22,14 +34,12 @@ public class ZoneDto {
         this.kind = kind;
     }
 
-    /** The kind from the flag the zone tools put on the shape, or null if it isn't a zone. */
+    /** The kind from the flag the zone tool put on the shape, or null if it isn't a zone. */
     public static Kind kindOf(MapItem item) {
-        if (!(item instanceof Shape))
-            return null;
-        if (item.hasMetaValue(AoZoneTool.KEY_IS_AO))
-            return Kind.AO;
-        if (item.hasMetaValue(ExclusionZoneTool.KEY_IS_EXCLUSION))
-            return Kind.EXCLUSION;
+        if (item instanceof Shape)
+            for (Kind k : Kind.values())
+                if (item.hasMetaValue(k.key))
+                    return k;
         return null;
     }
 

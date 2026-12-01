@@ -2,8 +2,6 @@
 <resources>
     
     <color name="white">#ffffff</color>
-    <color name="darker_gray">#121212</color>
-    <color name="heading_yellow">#dfb228</color>
 
     <!-- Landing pane: one accent for "you are here", greys for everything else -->
     <color name="accent">#4fc3f7</color>

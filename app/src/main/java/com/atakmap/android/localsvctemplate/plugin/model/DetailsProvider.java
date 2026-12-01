@@ -27,10 +27,6 @@ import com.atakmap.android.maps.MapItem;
  */
 public class DetailsProvider implements ExtraDetailsProvider {
 
-    // ATAK's details heading colour and font sizes (heading_yellow, draper_font, draper_title_font)
-    private static final int HEADING = 0xFFDFB228;
-    private static final float HEADING_SP = 10;
-    private static final float VALUE_SP = 15;
 
     private final Context context;   // ATAK's context: these views live in ATAK's details page
     private final Registry registry;
@@ -91,14 +87,19 @@ public class DetailsProvider implements ExtraDetailsProvider {
             int pad = Math.round(6 * c.getResources().getDisplayMetrics().density);
             setPadding(pad, pad, pad, pad);
 
+            // ATAK's own heading colour and sizes, as its details layouts use them (heading:
+            // heading_yellow, draper_font; value: draper_title_font). c is ATAK's
+            // context, so ATAK's resources resolve (in the plugin's they'd be the plugin's)
             heading = new TextView(c);
-            heading.setTextColor(HEADING);
-            heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, HEADING_SP);
+            heading.setTextColor(c.getColor(com.atakmap.app.R.color.heading_yellow));
+            heading.setTextSize(TypedValue.COMPLEX_UNIT_PX,
+                    c.getResources().getDimension(com.atakmap.app.R.dimen.draper_font));
             addView(heading);
 
             value = new TextView(c);
             value.setTextColor(Color.WHITE);
-            value.setTextSize(TypedValue.COMPLEX_UNIT_SP, VALUE_SP);
+            value.setTextSize(TypedValue.COMPLEX_UNIT_PX,
+                    c.getResources().getDimension(com.atakmap.app.R.dimen.draper_title_font));
             value.setLineSpacing(0, 1.15f);
             addView(value);
         }

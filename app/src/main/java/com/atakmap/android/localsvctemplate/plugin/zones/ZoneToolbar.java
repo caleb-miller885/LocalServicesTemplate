@@ -7,7 +7,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
-import android.graphics.Typeface;
 import android.util.TypedValue;
 import android.widget.Button;
 import android.widget.ImageButton;
@@ -44,7 +43,7 @@ public class ZoneToolbar implements IToolbarExtension2, ToolListener {
     private final Button done;
     private ImageButton drawing;   // the zone button that started the shape tool, null when idle
 
-    public ZoneToolbar(Context pluginContext, MapView mv, ExclusionZoneTool exclusionTool, AoZoneTool aoTool) {
+    public ZoneToolbar(Context pluginContext, MapView mv, ZoneTool exclusionTool, ZoneTool aoTool) {
         this.pluginContext = pluginContext;
 
         // built in code: ActionBarView is an ATAK class, so this avoids the plugin inflater
@@ -121,18 +120,17 @@ public class ZoneToolbar implements IToolbarExtension2, ToolListener {
             ToolbarBroadcastReceiver.getInstance().repositionToolbar();   // the bar changed width
     }
 
-    /** Same look as the Undo / End Shape buttons on ATAK's drawing toolbar (btn_gray, bold 13sp). */
+    /**
+     * Same look as the Undo / End Shape buttons on ATAK's drawing toolbar: ATAK's own darkButton
+     * style (btn_gray, bold white text), in ATAK's context, where ATAK's styles resolve.
+     */
     private Button textButton(int text, View.OnClickListener onClick) {
         float density = pluginContext.getResources().getDisplayMetrics().density;
         int pad = Math.round(4 * density);
-        Button b = new Button(pluginContext);
-        b.setText(text);
+        Button b = new Button(bar.getContext(), null, 0, com.atakmap.app.R.style.darkButton);
+        b.setText(pluginContext.getString(text));
         b.setAllCaps(false);
-        b.setBackground(pluginContext.getDrawable(R.drawable.btn_gray));
-        b.setTextColor(0xFFFFFFFF);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        b.setTypeface(null, Typeface.BOLD);
-        b.setShadowLayer(3, 2, 2, 0xFFAAAAAA);
         b.setPadding(pad, 0, pad, 0);
         b.setMinWidth(0);
         b.setMinimumWidth(0);

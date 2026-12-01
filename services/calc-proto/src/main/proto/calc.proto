@@ -103,20 +103,28 @@ message Algorithm {
   repeated Parameter parameters = 4;
 }
 
-// One setting of an algorithm. Values travel as text, as preferences store them.
+// One setting of an algorithm: a list to pick from, a range, or on/off. The settings screen
+// shows buttons, a slider, or a switch. Values travel as text, as preferences store them.
 message Parameter {
-  enum Type {
-    INT = 0;
-    DOUBLE = 1;
+  enum Kind {
+    LIST = 0;                   // one of choices
+    RANGE = 1;                  // a number in range
     BOOL = 2;                   // "true" / "false"
-    CHOICE = 3;                 // one of choices
   }
   string key = 1;               // the key in OptimiseRouteRequest.parameters
   string name = 2;
   string description = 3;
-  Type type = 4;
+  Kind kind = 4;
   string default_value = 5;
-  repeated string choices = 6;  // CHOICE only
+  repeated string choices = 6;  // LIST
+  Range range = 7;              // RANGE
+}
+
+// min..max inclusive, in steps of step from min.
+message Range {
+  double min = 1;
+  double max = 2;
+  double step = 3;
 }
 
 // ---- 3. heatmap image (long, large binary result) ------------------------------------------
@@ -127,6 +135,11 @@ message RenderHeatmapRequest {
   int64 seed = 3;               // same seed, same image
   int32 simulate_ms = 4;        // DEMO ONLY: extra time per progress step
   GeoBounds bounds = 5;         // the area to cover
+  // What the coverage is for (the coverage dialog). The real service models these; the stand-in
+  // ignores them and paints made-up signal over the bounds.
+  repeated LatLon sites = 6;    // the transmitters: the selected nodes
+  double frequency_mhz = 7;
+  double range_m = 8;
 }
 
 message HeatmapImage {

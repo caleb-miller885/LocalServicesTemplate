@@ -107,6 +107,7 @@ android {
 
     buildFeatures {
         buildConfig = true
+        aidl = true   // src/main/aidl: the equipment manager's interface (equipment/)
     }
 
     compileOptions {
@@ -287,9 +288,10 @@ def getCommandFlavor() {
 dependencies {
     implementation fileTree(dir: 'libs', include: '*.jar')
 
-    // The services: the generated gRPC lite code + the core implementations, published by the
-    // services build (../services). Pin the exact version; no protoc runs in this build. See README.md.
-    implementation 'com.example:calc-services:1.0.0'
+    // The services' contract: the generated gRPC lite code (stubs and messages), published by the
+    // services build (../services). The services themselves run in their own app (../services-app).
+    // Pin the exact version; no protoc runs in this build. See README.md.
+    implementation 'com.example:calc-proto:2.1.0'
 
     // gRPC transports:
     //   grpc-binder - talks to the services running on this device (Android Binder, no network)
@@ -299,6 +301,7 @@ dependencies {
 
     // PC unit tests (app/src/test) - the stock template omits this
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'io.grpc:grpc-inprocess:1.84.0'   // terrain/ tests: a real gRPC server in memory
 }
 
 configurations.all {

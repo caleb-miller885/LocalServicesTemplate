@@ -23,6 +23,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * The landing page: nodes, waypoints and zones, one list showing at a time, switched by the
@@ -35,7 +36,8 @@ import java.util.Map;
  * by UID, so ticks and open checklists survive switching lists; {@link #switchView} just moves one
  * list's rows into the list container.
  *
- * Tapping a row pans the map to it. Call on the UI thread.
+ * Tapping a row pans the map to it; a node row's gear opens its equipment settings. Call on the
+ * UI thread.
  */
 public class LandingPane {
 
@@ -50,6 +52,7 @@ public class LandingPane {
     private final View root;
     private final LinearLayout list;   // the list container: holds the rows of the list showing
     private final TextView empty;
+    private final Consumer<NodeDto> onNodeSettings;
 
     // every item's row, by UID
     private final Map<String, View> nodeRows = new LinkedHashMap<>();
@@ -57,9 +60,12 @@ public class LandingPane {
     private final Map<String, View> zoneRows = new LinkedHashMap<>();
     private int showing = NODES;
 
-    public LandingPane(Context pluginContext, View root, Registry registry) {
+    /** @param onNodeSettings what a node row's gear does: open that node's equipment settings */
+    public LandingPane(Context pluginContext, View root, Registry registry,
+            Consumer<NodeDto> onNodeSettings) {
         this.pluginContext = pluginContext;
         this.registry = registry;
+        this.onNodeSettings = onNodeSettings;
         this.root = root;
         list = root.findViewById(R.id.landing_list);
         // Every row is inflated from the same layout, so its widgets share ids (every node row's
@@ -121,7 +127,10 @@ public class LandingPane {
         return row;
     }
 
-    /** Callsign, profile, status, and the tick that selects the node for the next area drawn. */
+    /**
+     * Callsign, profile, status, the tick that selects the node (for coverage and the next area
+     * drawn), and the gear for its equipment settings.
+     */
     private void bindNode(NodeDto n) {
         View row = nodeRows.get(n.uid());
         if (row == null)
@@ -136,6 +145,10 @@ public class LandingPane {
         CheckBox select = row.findViewById(R.id.row_select);
         select.setChecked(registry.isSelected(n));
         select.setOnClickListener(v -> registry.select(n, select.isChecked()));
+
+        View settings = row.findViewById(R.id.row_settings);
+        settings.setVisibility(n.equipment.isEmpty() ? View.GONE : View.VISIBLE);
+        settings.setOnClickListener(v -> onNodeSettings.accept(n));
     }
 
     // ---- waypoints -------------------------------------------------------------------------------
@@ -230,7 +243,6 @@ public class LandingPane {
         for (int i = 0; i < SEGMENT.length; i++)
             root.findViewById(SEGMENT[i]).setSelected(i == which);
         ((TextView) root.findViewById(R.id.list_caption)).setText(CAPTION[which]);
-        root.findViewById(R.id.btn_draw_zones).setVisibility(which == ZONES ? View.VISIBLE : View.GONE);
         empty.setText(EMPTY[which]);
         updateCounts();
     }

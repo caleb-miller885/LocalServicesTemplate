@@ -2,16 +2,14 @@ package com.atakmap.android.localsvctemplate.plugin;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.preference.CheckBoxPreference;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
-import android.preference.PreferenceManager;
-import android.text.InputType;
 
-import com.atakmap.android.gui.PanCheckBoxPreference;
-import com.atakmap.android.gui.PanEditTextPreference;
 import com.atakmap.android.gui.PanListPreference;
+import com.atakmap.android.gui.PanSwitchPreference;
+import com.atakmap.android.preference.AtakPreferences;
 import com.atakmap.android.preference.PluginPreferenceFragment;
 import com.example.calc.proto.Algorithm;
 import com.example.calc.proto.CalcGrpc;
@@ -32,8 +30,9 @@ import io.grpc.stub.StreamObserver;
  * <ul>
  * <li>The endpoint (on device, or a remote host:port) is fixed, so it's in res/xml/preferences.xml.</li>
  * <li>The optimisation algorithms and their settings come from the service. Each time the screen
- *     opens it calls ListAlgorithms and adds one preference per Parameter, of the kind its type
- *     needs. Nothing is cached: the screen shows what the service offers now.</li>
+ *     opens it calls ListAlgorithms and adds one preference per Parameter, by its kind: buttons
+ *     for a LIST, a slider for a RANGE (both {@link PickerPreference}), ATAK's switch for a BOOL.
+ *     Nothing is cached: the screen shows what the service offers now.</li>
  * </ul>
  *
  * A parameter's value is stored under {@link #paramKey}, and {@link #applyTo} copies the chosen
@@ -83,12 +82,12 @@ public class LocalServicesPreferenceFragment extends PluginPreferenceFragment {
 
     /** Puts the chosen algorithm, and every value stored for it, into the request. */
     public static void applyTo(Context atakContext, OptimiseRouteRequest.Builder request) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(atakContext);
-        String algorithm = prefs.getString(ALGORITHM, "");   // "" = the service's first
+        AtakPreferences prefs = AtakPreferences.getInstance(atakContext);
+        String algorithm = prefs.get(ALGORITHM, "");   // "" = the service's first
         request.setAlgorithm(algorithm);
         String prefix = paramPrefix(algorithm);
         for (Map.Entry<String, ?> e : prefs.getAll().entrySet())
-            if (e.getKey().startsWith(prefix))   // a tick box stores a Boolean: "true"/"false"
+            if (e.getKey().startsWith(prefix))   // a switch stores a Boolean: "true"/"false"
                 request.putParameters(e.getKey().substring(prefix.length()),
                         String.valueOf(e.getValue()));
     }
@@ -96,6 +95,16 @@ public class LocalServicesPreferenceFragment extends PluginPreferenceFragment {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);   // the static XML
+
+        // "Run services on device" on: the remote address isn't used, so grey it out. Done here,
+        // not with android:dependency in the XML, which ATAK's plugin screens can't resolve.
+        CheckBoxPreference local = (CheckBoxPreference) findPreference(LOCAL);
+        Preference remote = findPreference(REMOTE);
+        remote.setEnabled(!local.isChecked());
+        local.setOnPreferenceChangeListener((p, on) -> {
+            remote.setEnabled(!(Boolean) on);
+            return true;
+        });
 
         PreferenceCategory category = (PreferenceCategory) findPreference(ALGORITHMS_CATEGORY);
         Preference status = new Preference(getActivity());
@@ -164,35 +173,14 @@ public class LocalServicesPreferenceFragment extends PluginPreferenceFragment {
         }
     }
 
-    /** One preference for one parameter: a tick box, a list, or a text box for numbers. */
+    /** One preference for one parameter, by its kind: buttons, a slider, or ATAK's switch. */
     private static Preference preference(Context c, String algorithmId, Parameter p) {
         Preference pref;
-        switch (p.getType()) {
-            case BOOL:
-                pref = new PanCheckBoxPreference(c);
-                pref.setDefaultValue(Boolean.parseBoolean(p.getDefaultValue()));
-                break;
-            case CHOICE: {
-                String[] choices = p.getChoicesList().toArray(new String[0]);
-                PanListPreference list = new PanListPreference(c);
-                list.setEntries(choices);
-                list.setEntryValues(choices);
-                list.setDialogTitle(p.getName());
-                list.setDefaultValue(p.getDefaultValue());
-                pref = list;
-                break;
-            }
-            default: {   // INT, DOUBLE
-                PanEditTextPreference text = new PanEditTextPreference(c);
-                text.getEditText().setInputType(p.getType() == Parameter.Type.DOUBLE
-                        ? InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
-                                | InputType.TYPE_NUMBER_FLAG_SIGNED
-                        : InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
-                text.setDialogTitle(p.getName());
-                text.setDefaultValue(p.getDefaultValue());
-                pref = text;
-                break;
-            }
+        if (p.getKind() == Parameter.Kind.BOOL) {
+            pref = new PanSwitchPreference(c);
+            pref.setDefaultValue(Boolean.parseBoolean(p.getDefaultValue()));
+        } else {
+            pref = new PickerPreference(c, p);
         }
         pref.setKey(paramKey(algorithmId, p.getKey()));
         pref.setTitle(p.getName());

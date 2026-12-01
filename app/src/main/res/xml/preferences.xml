@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The plugin's settings, under ATAK's Settings > Tool Preferences. The endpoint is fixed, so it's
      here; the algorithm settings come from the service, so LocalServicesPreferenceFragment adds
-     them to the "localsvc_algorithms" category when the screen opens. -->
+     them to the "localsvc_algorithms" category when the screen opens.
+     No android:dependency here: ATAK's PluginPreferenceFragment moves these preferences into a
+     new screen, and a dependency can't find its target there (it crashes ATAK).
+     LocalServicesPreferenceFragment greys the remote address out in code instead. -->
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
 
     <PreferenceCategory android:title="@string/pref_services">
@@ -15,8 +18,6 @@
         <com.atakmap.android.gui.PanEditTextPreference
             android:key="localsvc_remote"
             android:defaultValue="@string/remote_address_default"
-            android:dependency="localsvc_local"
-            android:disableDependentsState="true"
             android:inputType="textUri"
             android:dialogTitle="@string/remote_address_label"
             android:title="@string/remote_address_label"

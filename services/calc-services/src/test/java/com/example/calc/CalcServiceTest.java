@@ -132,7 +132,7 @@ public class CalcServiceTest {
         assertEquals("anneal", anneal.getId());
         Parameter move = anneal.getParametersList().stream()
                 .filter(p -> p.getKey().equals("move")).findFirst().get();
-        assertEquals(Parameter.Type.CHOICE, move.getType());
+        assertEquals(Parameter.Kind.LIST, move.getKind());
         assertEquals(Arrays.asList("reverse", "swap"), move.getChoicesList());
     }
 
@@ -276,5 +276,27 @@ public class CalcServiceTest {
 
     private static int readInt(byte[] b, int at) {
         return (b[at] & 0xff) << 24 | (b[at + 1] & 0xff) << 16 | (b[at + 2] & 0xff) << 8 | (b[at + 3] & 0xff);
+    }
+
+    @Test
+    public void everyParameterHasWhatItsKindNeedsAndADefaultItAllows() {
+        for (Algorithm a : calc.listAlgorithms(ListAlgorithmsRequest.getDefaultInstance()).getAlgorithmsList())
+            for (Parameter p : a.getParametersList()) {
+                String name = a.getId() + "/" + p.getKey();
+                switch (p.getKind()) {
+                    case RANGE:
+                        assertTrue(name + " has a range", p.hasRange());
+                        double d = Double.parseDouble(p.getDefaultValue());
+                        assertTrue(name + " default inside its range",
+                                d >= p.getRange().getMin() && d <= p.getRange().getMax());
+                        break;
+                    case LIST:
+                        assertTrue(name + " default is a choice", p.getChoicesList().contains(p.getDefaultValue()));
+                        break;
+                    default:   // BOOL
+                        assertTrue(name + " default is true/false",
+                                p.getDefaultValue().equals("true") || p.getDefaultValue().equals("false"));
+                }
+            }
     }
 }

@@ -12,8 +12,9 @@ import io.grpc.binder.SecurityPolicy;
 /**
  * gRPC-over-Binder security check: only lets in apps with the given package names.
  *
- * By default grpc-binder only trusts the same app on both ends. ATAK and this plugin are different
- * apps, so the service allows ATAK (LocalServiceHost) and ATAK allows the plugin (GrpcChannels).
+ * By default grpc-binder only trusts the same app on both ends, and here the two ends are always
+ * different apps: ATAK allows the local services app (GrpcChannels), and the equipment manager
+ * allows ATAK and this plugin (EquipmentManagerService).
  */
 public final class AllowPackages extends SecurityPolicy {
     private final PackageManager packageManager;

@@ -14,6 +14,7 @@ import com.example.calc.proto.Parameter;
 import com.example.calc.proto.Progress;
 import com.example.calc.proto.RangeBearingRequest;
 import com.example.calc.proto.RangeBearingResult;
+import com.example.calc.proto.Range;
 import com.example.calc.proto.RenderHeatmapRequest;
 import com.example.calc.proto.RenderHeatmapUpdate;
 import com.google.protobuf.ByteString;
@@ -70,24 +71,24 @@ public class CalcService extends CalcGrpc.CalcImplBase {
                     .setId("two_opt").setName("Random 2-opt")
                     .setDescription("Keeps any change that makes the route shorter. Fast.")
                     .addParameters(param("iterations", "Iterations", "How many changes to try",
-                            Parameter.Type.INT, "20000"))
+                            Parameter.Kind.RANGE, "20000").setRange(range(1000, 100000, 1000)))
                     .addParameters(param("seed", "Seed", "Same seed, same route",
-                            Parameter.Type.INT, "1")))
+                            Parameter.Kind.RANGE, "1").setRange(range(1, 100, 1))))
             .addAlgorithms(Algorithm.newBuilder()
                     .setId("anneal").setName("Simulated annealing")
                     .setDescription("Sometimes keeps a worse change early on, to escape a poor route.")
                     .addParameters(param("iterations", "Iterations", "How many changes to try",
-                            Parameter.Type.INT, "20000"))
+                            Parameter.Kind.RANGE, "20000").setRange(range(1000, 100000, 1000)))
                     .addParameters(param("start_temperature_m", "Start temperature (m)",
                             "How much longer a change may make the route at the start",
-                            Parameter.Type.DOUBLE, "500"))
+                            Parameter.Kind.RANGE, "500").setRange(range(0, 2000, 50)))
                     .addParameters(param("move", "Move", "How a change rearranges the route",
-                            Parameter.Type.CHOICE, "reverse").addChoices("reverse").addChoices("swap"))
+                            Parameter.Kind.LIST, "reverse").addChoices("reverse").addChoices("swap"))
                     .addParameters(param("keep_best", "Keep best",
                             "Return the shortest route seen, not the last one",
-                            Parameter.Type.BOOL, "true"))
+                            Parameter.Kind.BOOL, "true"))
                     .addParameters(param("seed", "Seed", "Same seed, same route",
-                            Parameter.Type.INT, "1")))
+                            Parameter.Kind.RANGE, "1").setRange(range(1, 100, 1))))
             .build();
 
     @Override
@@ -199,10 +200,14 @@ public class CalcService extends CalcGrpc.CalcImplBase {
         out.onCompleted();
     }
 
+    private static Range range(double min, double max, double step) {
+        return Range.newBuilder().setMin(min).setMax(max).setStep(step).build();
+    }
+
     private static Parameter.Builder param(String key, String name, String description,
-            Parameter.Type type, String defaultValue) {
+            Parameter.Kind kind, String defaultValue) {
         return Parameter.newBuilder().setKey(key).setName(name).setDescription(description)
-                .setType(type).setDefaultValue(defaultValue);
+                .setKind(kind).setDefaultValue(defaultValue);
     }
 
     /** A parameter's value as text, or the default if the request doesn't have it (or it's blank). */

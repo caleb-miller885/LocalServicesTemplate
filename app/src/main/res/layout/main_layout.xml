@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 
-<!-- Icon toolbar along the top, one page per icon; the Picture page (landing_page.xml) is what the
-     pane opens on. Long-press an icon for its name. -->
+<!-- One pane. Along the top, one icon per action: each opens something on the map (a toolbar,
+     like ATAK's drawing button) or a dialog, and the pane stays as it is. Long-press an icon for
+     its name. Under the icons, the status strip for the call running or just finished; under
+     that, the lists (landing_page.xml). -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -14,47 +16,37 @@
         android:layout_height="wrap_content"
         android:orientation="horizontal">
 
+        <!-- opens the zone toolbar on the map -->
         <ImageButton
-            android:id="@+id/tab_picture"
-            style="@style/toolbarIcon"
-            android:contentDescription="@string/tab_picture"
-            android:src="@drawable/ic_tab_picture"
-            android:tooltipText="@string/tab_picture" />
+            android:id="@+id/action_zones"
+            style="@style/actionIcon"
+            android:contentDescription="@string/action_zones"
+            android:src="@drawable/ic_zone_toolbar"
+            android:tooltipText="@string/action_zones" />
 
+        <!-- coverage dialog for the ticked nodes -->
         <ImageButton
-            android:id="@+id/tab_services"
-            style="@style/toolbarIcon"
-            android:contentDescription="@string/tab_services"
-            android:src="@drawable/ic_tab_services"
-            android:tooltipText="@string/tab_services" />
+            android:id="@+id/action_coverage"
+            style="@style/actionIcon"
+            android:contentDescription="@string/action_coverage"
+            android:src="@drawable/ic_action_coverage"
+            android:tooltipText="@string/action_coverage" />
 
+        <!-- the calculation examples, as a list to pick from -->
         <ImageButton
-            android:id="@+id/tab_layers"
-            style="@style/toolbarIcon"
-            android:contentDescription="@string/tab_layers"
-            android:src="@drawable/ic_tab_layers"
-            android:tooltipText="@string/tab_layers" />
+            android:id="@+id/action_examples"
+            style="@style/actionIcon"
+            android:contentDescription="@string/action_examples"
+            android:src="@drawable/ic_action_examples"
+            android:tooltipText="@string/action_examples" />
 
+        <!-- the plugin's Tool Preferences -->
         <ImageButton
-            android:id="@+id/tab_alerts"
-            style="@style/toolbarIcon"
-            android:contentDescription="@string/tab_alerts"
-            android:src="@drawable/ic_tab_alerts"
-            android:tooltipText="@string/tab_alerts" />
-
-        <ImageButton
-            android:id="@+id/tab_log"
-            style="@style/toolbarIcon"
-            android:contentDescription="@string/tab_log"
-            android:src="@drawable/ic_tab_log"
-            android:tooltipText="@string/tab_log" />
-
-        <ImageButton
-            android:id="@+id/tab_settings"
-            style="@style/toolbarIcon"
-            android:contentDescription="@string/tab_settings"
-            android:src="@drawable/ic_tab_settings"
-            android:tooltipText="@string/tab_settings" />
+            android:id="@+id/action_settings"
+            style="@style/actionIcon"
+            android:contentDescription="@string/action_settings"
+            android:src="@drawable/ic_action_settings"
+            android:tooltipText="@string/action_settings" />
     </LinearLayout>
 
     <View
@@ -62,69 +54,33 @@
         android:layout_height="1dp"
         android:background="@color/divider" />
 
-    <include
-        android:id="@+id/picture_page"
-        layout="@layout/landing_page"
+    <!-- Status strip: hidden until a call runs. Progress while it runs, then the outcome. The
+         cross cancels a running call, or hides the strip. -->
+    <LinearLayout
+        android:id="@+id/status_strip"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1" />
-
-    <ScrollView
-        android:id="@+id/services_page"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:visibility="gone"
-        android:fadeScrollbars="false">
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="12dp"
+        android:visibility="gone">
 
         <LinearLayout
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:layout_weight="1"
             android:orientation="vertical"
-            android:padding="6dp">
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp">
 
             <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/app_name" />
-
-
-            <!-- Calculation examples: one button per shape of the old REST API (calc.proto) -->
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="@string/calc_examples" />
-
-            <Button
-                android:id="@+id/btn_range"
+                android:id="@+id/output"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/range_bearing" />
-
-            <Button
-                android:id="@+id/btn_optimise"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/optimise_route" />
-
-            <Button
-                android:id="@+id/btn_render"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/render_heatmap" />
-
-            <Button
-                android:id="@+id/btn_coverage_dialog"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/coverage_dialog" />
-
-            <Button
-                android:id="@+id/btn_cancel"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/cancel" />
+                android:maxLines="3"
+                android:ellipsize="end"
+                android:textColor="@color/white"
+                android:textSize="12sp" />
 
             <ProgressBar
                 android:id="@+id/progress"
@@ -133,25 +89,24 @@
                 android:layout_height="wrap_content"
                 android:max="100"
                 android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/output"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:textIsSelectable="true" />
-
         </LinearLayout>
-    </ScrollView>
 
-    <!-- Shared by the icons that don't have a page yet -->
-    <TextView
-        android:id="@+id/placeholder_page"
+        <TextView
+            android:id="@+id/status_close"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="@drawable/tab_indicator"
+            android:contentDescription="@string/cancel"
+            android:gravity="center"
+            android:text="✕"
+            android:textColor="@color/text_secondary"
+            android:textSize="16sp" />
+    </LinearLayout>
+
+    <include
+        android:id="@+id/picture_page"
+        layout="@layout/landing_page"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1"
-        android:gravity="center"
-        android:padding="16dp"
-        android:textColor="@color/text_secondary"
-        android:visibility="gone" />
+        android:layout_weight="1" />
 </LinearLayout>
