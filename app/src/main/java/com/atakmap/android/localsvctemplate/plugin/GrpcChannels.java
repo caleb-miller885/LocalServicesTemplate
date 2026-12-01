@@ -5,7 +5,7 @@ import android.os.Handler;
 import android.os.Looper;
 
 import com.atakmap.android.localsvctemplate.plugin.localsvc.AllowPackages;
-import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainService;
+import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainServiceHost;
 
 import java.util.concurrent.Executor;
 
@@ -61,7 +61,7 @@ public final class GrpcChannels {
     }
 
     /**
-     * The TAK terrain service (terrain/TerrainService, this plugin's ":terrain" process): the
+     * The TAK terrain service (terrain/TerrainServiceHost, this plugin's ":terrain" process): the
      * Elevation service backed by ATAK's data, and the terrain link that feeds it. Starts it on
      * first use.
      *
@@ -71,7 +71,7 @@ public final class GrpcChannels {
     public static ManagedChannel terrain(Context pluginContext, Context atakContext) {
         return BinderChannelBuilder
                 .forAddress(AndroidComponentAddress.forRemoteComponent(pluginContext.getPackageName(),
-                        TerrainService.class.getName()), atakContext)
+                        TerrainServiceHost.class.getName()), atakContext)
                 .securityPolicy(new AllowPackages(atakContext, pluginContext.getPackageName()))
                 .maxInboundMessageSize(MAX_MESSAGE_BYTES)
                 .executor(UI_THREAD)

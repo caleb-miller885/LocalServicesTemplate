@@ -1,0 +1,26 @@
+// The contract: src/main/proto/*.proto, turned into Java (messages, client stubs, ImplBase
+// server base classes) at build time. Both the plugin and the services app depend on this.
+apply plugin: 'com.google.protobuf'
+
+dependencies {
+    // "api" so users of this library also see grpc-stub and protobuf-lite
+    api "io.grpc:grpc-stub:$grpcVersion"
+    api "io.grpc:grpc-protobuf-lite:$grpcVersion"
+    compileOnly 'org.apache.tomcat:annotations-api:6.0.53' // @Generated in the generated code
+}
+
+// "lite" is the Android-sized flavour of protobuf.
+protobuf {
+    protoc { artifact = "com.google.protobuf:protoc:$protocVersion" }
+    plugins {
+        grpc { artifact = "io.grpc:protoc-gen-grpc-java:$grpcVersion" }
+    }
+    generateProtoTasks {
+        all().configureEach { task ->
+            task.addIncludeDir(files('src/main/proto-include'))   // importable, but no code generated
+            task.builtins { java { option 'lite' } }
+            // write XxxGrpc next to the messages, so the IDE shows one generated package, not two
+            task.plugins { grpc { option 'lite'; outputSubDir = 'java' } }
+        }
+    }
+}

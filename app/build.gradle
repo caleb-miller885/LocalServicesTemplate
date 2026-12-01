@@ -230,7 +230,7 @@ android {
     }
 
     defaultConfig {
-        minSdkVersion 24 // grpc-binder needs Android 7.0+
+        minSdkVersion 27 // grpc-binder needs 24+; the terrain link's SharedMemory needs 27+
         targetSdkVersion 34
 
         def runTasks = gradle.startParameter.taskNames
@@ -291,7 +291,7 @@ dependencies {
     // The services' contract: the generated gRPC lite code (stubs and messages), published by the
     // services build (../services). The services themselves run in their own app (../services-app).
     // Pin the exact version; no protoc runs in this build. See README.md.
-    implementation 'com.example:calc-proto:2.1.0'
+    implementation 'com.example:calc-proto:2.3.0'
 
     // gRPC transports:
     //   grpc-binder - talks to the services running on this device (Android Binder, no network)

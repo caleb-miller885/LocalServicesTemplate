@@ -37,7 +37,7 @@ STATUS
 Template. The service tests pass on a PC (including streaming, cancellation, a 4 MB+ image, and
 the terrain link round trip). The plugin's debug and release APKs build against the ATAK 5.7.0
 CIV SDK with gRPC 1.84.0, using the services' contract as a published library
-(`com.example:calc-proto:2.1.0` from Maven local); the plugin APK no longer contains the service
+(`com.example:calc-proto:2.3.0` from Maven local); the plugin APK no longer contains the service
 code. The local services app (`services-app/`) builds as its own APK. **The split into two APKs
 (binding across apps, package visibility, the terrain link on real elevation data) has not yet
 been run on a device.**
@@ -59,7 +59,7 @@ EQUIPMENT REQUIRED
 _________________________________________________________________
 EQUIPMENT SUPPORTED
 
-Android 7.0 (API 24) or newer, as required by grpc-binder.
+Android 8.1 (API 27) or newer: grpc-binder needs 7.0, and the terrain link's shared memory 8.1.
 
 _________________________________________________________________
 COMPILATION
@@ -336,13 +336,13 @@ Two APKs, four processes:
 │   channel = GrpcChannels.local(...) ──────┼────────────────────►│   └─ CalcService, propagation... │
 │          or GrpcChannels.remote(...) ─────┼──► network server   │         │ child-service clients  │
 │                                           │                     │         │ (TakTerrain channel)   │
-│ TerrainProvider (ElevationManager) ─┐     │                     └─────────┼────────────────────────┘
-│ plugin's own Elevation calls ───────┼──┐  │                               │ Elevation (spec), Binder
-└─────────────────────────────────────┼──┼──┘                               │
-          terrain link (2.6) ─────────┘  │  ┌─ ":terrain" process (APK 1) ──▼───────────────────────┐
-                                         └─►│ TerrainService: the TAK terrain service               │
-                                            │   ElevationService (elevation.proto) + tile cache     │
-                                            │   TerrainLinkService ◄── ATAK's heights                │
+│ TakElevationProvider (createHeightmap) ─┐ │                     └─────────┼────────────────────────┘
+│ plugin's own Elevation calls ─────────┼─┐ │                               │ Elevation (spec), Binder
+└───────────────────────────────────────┼─┼─┘                               │
+   terrain link · AIDL (2.6) ───────────┘ │ ┌─ ":terrain" process (APK 1) ──▼───────────────────────┐
+                                          └►│ TerrainService: the TAK terrain service (the spec)    │
+                                            │   + block cache, hosted by TerrainServiceHost         │
+                                            │   ProviderLink ◄── ATAK's heights (AIDL)            │
                                             └───────────────────────────────────────────────────────┘
   ":equipment" process (APK 1): EquipmentManagerService, AIDL from the plugin (4.5)
 ```
@@ -352,7 +352,7 @@ Two APKs, four processes:
 - **The local services app** (`services-app/`) is an ordinary Android app with no screen. It runs
   the service code (`com.example:calc-services`) and serves it over grpc-binder. It's built,
   signed and installed separately from the plugin, and isn't part of the plugin's TAK submission.
-- **The TAK terrain service** (`terrain/TerrainService`, the plugin's `:terrain` process) is the
+- **The TAK terrain service** (`terrain/TerrainService`, hosted by `TerrainServiceHost` in the plugin's `:terrain` process) is the
   Elevation microservice on the phone, backed by ATAK's elevation data (2.6). The services that
   call an elevation service remotely get a client for this one instead.
 - **The equipment manager** stays in the plugin's APK, in its own `:equipment` process, on a
@@ -435,7 +435,7 @@ A refused connection fails with `PERMISSION_DENIED`.
 ## 2.5 Threads, briefly
 
 - **In ATAK:** all observer callbacks run on the UI thread (`GrpcChannels` sets
-  `.executor(UI_THREAD)`). Update views freely, but keep the work light. `TerrainProvider` does
+  `.executor(UI_THREAD)`). Update views freely, but keep the work light. `TakElevationProvider` does
   its elevation lookups on its own thread.
 - **In the services app:** the service's methods run on gRPC's worker threads, and several calls
   can run at once. Service code must be thread-safe, just as it already had to be on the server.
@@ -446,7 +446,7 @@ A refused connection fails with `PERMISSION_DENIED`.
 
 `elevation.proto` defines the **Elevation** service: profiles along a path, line of sight, bulk
 heights and the EGM96 geoid. On a server it's the elevation microservice. On the phone it's the
-**TAK terrain service**, `TerrainService`, which runs in the plugin's own `:terrain` process (like
+**TAK terrain service**, `TerrainService`, hosted by `TerrainServiceHost` in the plugin's own `:terrain` process (like
 the equipment manager), backed by whatever DTED, SRTM or lidar the user has loaded in ATAK.
 
 ### Who calls it: child-service clients
@@ -467,7 +467,7 @@ new PropagationService(ElevationGrpc.newBlockingStub(terrain), ...)  // the cons
 | one that also runs in the services app | network channel | in-process channel (`InProcessChannelBuilder`, `io.grpc:grpc-inprocess`) |
 
 The plugin calls the same service on `GrpcChannels.terrain(...)` (the line-of-sight example).
-`TerrainService` lets in ATAK (the plugin's code) and the services app; the services app only
+`TerrainServiceHost` lets in ATAK (the plugin's code) and the services app; the services app only
 connects to the plugin's package (and has it in its `<queries>`, to be able to see it).
 
 ### The rpcs
@@ -486,62 +486,81 @@ naming it (`requests[2].waypoints[1]: latitude 100 ...`), and nothing is returne
 point isn't an error: `has_data` is false and the heights are NaN; line of sight answers
 `NO_DATA` when an end it needs (AGL heights) has none.
 
-### Getting the heights out of ATAK: the terrain link
+### Getting the heights out of ATAK: the terrain link (AIDL)
+
+The rule in this plugin: **inside the plugin** (ATAK's process ⇄ the plugin's own `:terrain` and
+`:equipment` processes) it's **AIDL**; **outside the plugin** (the local services app, remote
+servers) it's **gRPC**.
 
 `:terrain` has no ATAK classes (a separate process never does), so `ElevationManager` is out of
-its reach, and ATAK's process can't be called into (ATAK exports no service a plugin can add to).
-So the plugin, in ATAK's process, calls *in* and holds a stream open the other way round
-(`terrain.proto`, internal to the plugin):
+its reach, and nothing can bind into ATAK's process. So ATAK's process binds to `:terrain` and
+hands it a callback, like the equipment manager's status listener
+(`src/main/aidl/.../terrain/`):
 
 ```
-ATAK process (TerrainProvider)                    :terrain (TerrainLinkService)
-  Attach ─────────────── one long-lived call ───────────►
-         ◄────────────── GridRequest {id, bounds, rows x cols,      a cache tile the Elevation
-                                      max_resolution_m, fill_holes}  service doesn't have yet
-  ElevationManager.getElevation(grid posts)   (own thread)
-         ─────────────── GridReply {id, float values} ──►  matched by id, into the cache
+ATAK process (TakElevationProvider)                 :terrain (TerrainServiceHost → ProviderLink)
+  binds (action ACTION_PROVIDER), calls
+  ITerrainHost.registerProvider(this) ─────────────►  keeps the provider; watches it for death
+                                       ◄─────────────  ITakElevationProvider.fillTile(bounds, 512×512)
+  ElevationManager.createHeightmap(tile)               on a cache miss, at most 2 at once
+  heights into SharedMemory ──────────────────────►  maps it read-only, copies into the tile
 ```
 
+- **Shared memory, not a message.** A 512 x 512 tile is 1 MB of floats, which is the most one
+  Binder call can carry, so the heights go back in `SharedMemory` (Android 8.1+, hence
+  `minSdkVersion 27`): ATAK writes them once, `:terrain` reads them in place.
 - **On the device only.** ATAK's terrain goes from ATAK's process to `:terrain`, nowhere else.
-- **While the plugin runs.** `LocalServicesPlugin.onStart()` opens the terrain channel and starts
-  `TerrainProvider`; `onStop()` ends them. The call *is* the link: `withWaitForReady()` makes it
-  wait until `:terrain` is up. If `:terrain` stops or crashes, the call ends and `TerrainProvider`
-  attaches again (backoff 1 s → 30 s). If ATAK stops, `:terrain` sees the call end and Elevation
-  calls get `UNAVAILABLE` until a plugin attaches. The link also keeps `:terrain` (and its cache)
-  alive while the plugin runs.
-- **Starting up.** An Elevation call can start `:terrain` (the services app calling first) and get
-  there before the plugin's `Attach`; a fetch waits up to 5 s for a provider before failing
-  (`TerrainLinkService.DEFAULT_ATTACH_WAIT_MS`).
-- **For service code** it's an interface, `TerrainSource`. `ElevationService` takes one; in
-  tests (`FakeAtak`), or on a server with its own DEM, pass something else.
+  `registerProvider` only accepts ATAK.
+- **While the plugin runs.** `LocalServicesPlugin.onStart()` starts `TakElevationProvider`, which
+  binds and registers; `onStop()` unbinds. If `:terrain` dies, Android restarts it and
+  `TakElevationProvider` registers again. If ATAK dies, `:terrain` is told (`linkToDeath`) and
+  Elevation calls get `UNAVAILABLE` until a provider registers. The binding also keeps `:terrain`
+  (and its cache) alive while the plugin runs.
+- **Starting up.** An Elevation call can start `:terrain` (the services app calling first) before
+  ATAK has registered; a fill waits up to 5 s for a provider before failing
+  (`ProviderLink.DEFAULT_ATTACH_WAIT_MS`).
+- **For service code** it's an interface, `TerrainSource`. `TerrainService` takes one; in tests
+  (`FakeAtak`, `ProviderLinkTest`), or on a server with its own DEM, pass something else.
 
-### Grids, resolution and the cache
+### The height grid and the cache
 
-The Elevation service never asks ATAK for single points. It asks for **tiles**: 256 × 256 posts
-on fixed grids at 3", 1", 1/3" or 1/9" of arc (about 93, 31, 10 and 3.4 m), and samples heights
-from them (bilinear). Neighbouring tiles share their edge posts, so every point comes from one
-tile. Why:
+TerrainService never asks ATAK for single points. It caches **blocks** of one worldwide grid
+and builds every profile from them:
 
-- **One request per area, not per point.** A tile request is a few bytes; the reply is 256 KB of
-  floats. A 20 km line of sight at 31 m needs 668 samples but only 2–4 tiles, fetched once and
-  then shared by every later call over the same ground.
-- **ATAK reads each of its own elevation tiles once per grid.** Its batch lookup queries its
-  sources once over the grid's bounds and samples all posts from each source tile in native code.
-- **A resolution cap.** ATAK normally uses the finest data it has. Each grid is fetched with
-  ATAK's `maxResolution` at half the grid spacing, so a 31 m grid reads DTED2 / SRTM, not 1 m
-  lidar. Posts that leaves empty are filled in a second, uncapped pass from whatever finer data
-  covers them (`fill_holes`), so the grid has the coarse data where it exists and the fine data
-  only where it's needed.
-- **`resolution_m`** in a request picks the nearest grid (30 → 1", 10 → 1/3", 5 → 1/9"); 0 is 1",
-  matching DTED2 and SRTM 1". Finer grids cost more tiles for the same area (a 1/9" tile is
-  only ~870 m across): one call may need at most 512 tiles, beyond which it fails with
-  `RESOURCE_EXHAUSTED`.
-- **Geoid** heights come from ATAK the same way, on a 15' grid (EGM96's own spacing), and give
+- **The grid:** a post every 1" of arc (~31 m north-south), with edges on whole arcseconds.
+  Those are DTED2's own posts (below 50 deg latitude), so with DTED2 each cached value *is*
+  the stored DTED height (converted to HAE). With coarser data (DTED1) the grid holds ATAK's
+  interpolation of it; with finer data (lidar) ATAK's value at each post. The grid never has
+  more detail than the data under it.
+- **A block** is 512 x 512 posts (~15.8 km square, 1 MB of floats). Neighbouring blocks share
+  their edge posts, so every point comes from one block.
+- **Filling a block:** one request over the terrain link; ATAK answers with one
+  `ElevationManager.createHeightmap` call on all its elevation sources combined (finest data
+  first, as `getElevation` would use). It lays out the posts and samples in native code: about
+  10x faster than `getElevation` over a list of points, with identical heights (measured with
+  the ElevationTest plugin: a 20 x 20 km area in ~0.17 s vs ~1.7 s on the emulator). ATAK's
+  streamed online terrain sources are left out: they fail under `createHeightmap`.
+- **A profile** (`GetProfile`, line of sight, bulk): place the sample points along the great
+  circle, then for each point read the four surrounding posts from its block and interpolate
+  (bilinear), the same way ATAK samples DTED. A void post is skipped; four voids give NaN.
+- **Geoid** heights come the same way, on a 15' grid (EGM96's own), giving
   `msl_m = hae_m - geoid_m`.
-- **The cache** keeps 64 MB of tiles (`ElevationService.DEFAULT_CACHE_BYTES`, about 250 tiles),
-  least recently used first out. Concurrent calls needing the same tile share one fetch. It lives
-  as long as `:terrain`, i.e. while the plugin runs. `GetStats` shows what's in it
-  (tiles and no-data posts per grid) and how it's doing (hits, misses, evictions, fetch times).
+- **The cache** holds 64 MB of blocks (`TerrainService.DEFAULT_CACHE_BYTES`, ~60 blocks),
+  least recently used first out. It lives as long as `:terrain`, i.e. while the plugin runs.
+  `GetStats` shows what's in it and how it's doing (hits, misses, evictions, fetch times).
+- **Many worker threads at once:** each request looks up each block it needs once, then reads
+  plain arrays, so any number of threads can sample at the same time. Requests that need the
+  same missing block share one fill (`TerrainServiceTest.manyWorkersAtOnceShareFills`: 32
+  threads, each block fetched once). The gRPC server keeps its default executor, which grows
+  with demand: a small fixed pool could deadlock, since a request waiting on a fill needs a free
+  thread for the fill's reply to arrive on. One call may need at most 512 blocks
+  (`RESOURCE_EXHAUSTED` beyond that).
+- **Speed** (emulator): from cached blocks, a 670-point profile costs ~0.3-0.6 ms to build; the
+  gRPC call itself costs ~1-1.3 ms and the server tops out around 900 calls/s however many
+  threads call it. So for big jobs, `BulkProfile` / `BulkLineOfSight` beat many single calls.
+- **Known gaps:** blocks already cached don't see elevation data loaded into ATAK later
+  (restart the plugin to refresh); widely scattered requests load a block per area touched, so a
+  "small requests straight from ATAK" path may be worth adding if a device shows churn.
 
 ### Line of sight
 
@@ -554,9 +573,9 @@ data don't block; they're counted in `no_data_count`. Mid-path the bulge is abou
 20 km and 31 m over 40 km (k = 1; three quarters of that with k = 4/3), so it matters at the
 ranges this is for.
 
-`ElevationServiceTest` (fake ATAK) and `TerrainLinkTest` (the real link, over in-process gRPC)
+`TerrainServiceTest` (fake ATAK) and `TerrainLinkTest` (the real link, over in-process gRPC)
 cover all of this on the PC, as the plugin's unit tests (`./gradlew testCivDebugUnitTest`). The
-classes in `terrain/` other than `TerrainProvider` and `TerrainService` are plain Java.
+classes in `terrain/` other than `TakElevationProvider` and `TerrainServiceHost` are plain Java.
 
 ## 2.7 Versions: two APKs, one contract
 
@@ -690,8 +709,8 @@ Here is what happens when you press **1. Range/bearing** with "Run services on d
    `LocalServiceHost.onCreate()` builds and starts the gRPC server with its services
    registered. Its `onBind()` hands back the connection point, and both sides run their
    `AllowPackages` checks. `withWaitForReady()` makes the call wait through all of this rather
-   than fail. In the meantime `TerrainProvider` attaches its terrain link on the same channel
-   (2.6).
+   than fail. (Separately, since the plugin started, `TakElevationProvider` has been attached to
+   the terrain service in `:terrain`: 2.6.)
 5. **The request crosses to the services app** over Binder. gRPC finds the `RangeBearing` rpc and runs
    `CalcService.rangeBearing(request, reply)` on a worker thread.
 6. **The service does its work.** It checks the request, calculates range and bearing, then
@@ -957,8 +976,7 @@ LocalServicesTemplate/
 │   │   ├── build.gradle          protobuf plugin config (lite), gRPC dependencies
 │   │   ├── src/main/proto/       the raw .proto files     ← the real services' .proto files go here
 │   │   │   ├── calc.proto        the example contract
-│   │   │   ├── elevation.proto   profiles, line of sight, heights, geoid (2.6)
-│   │   │   └── terrain.proto     the terrain link, ATAK process <-> :terrain (internal, 2.6)
+│   │   │   └── elevation.proto   profiles, line of sight, heights, geoid (2.6)
 │   │   └── src/main/proto-include/   import-only .proto files (1.4)
 │   └── calc-services/            THE CODE -> com.example:calc-services (the services app runs this)
 │       ├── src/main/java/        the core service code    ← the real service classes go here
@@ -976,7 +994,7 @@ LocalServicesTemplate/
 │           ├── AllowPackages.java       only ATAK may connect (2.4)
 │           └── VisibleToAtak.java       makes this app visible to ATAK (2.3)
 └── app/                          THE PLUGIN
-    ├── build.gradle              com.example:calc-proto, grpc-binder + grpc-okhttp, minSdk 24
+    ├── build.gradle              com.example:calc-proto, grpc-binder + grpc-okhttp, minSdk 27
     ├── proguard-gradle.txt       keep rules for gRPC and protobuf (release builds)
     └── src/main/
         ├── AndroidManifest.xml   the terrain service (":terrain") and equipment manager (":equipment")
@@ -985,11 +1003,11 @@ LocalServicesTemplate/
             ├── LocalServicesPlugin.java     the plugin + the actions          (ATAK process)
             ├── GrpcChannels.java            local / remote / terrain channels (ATAK process)
             ├── terrain/                     the TAK terrain service (2.6)
-            │   ├── TerrainService.java      the Android service in ":terrain": the gRPC server
-            │   ├── ElevationService.java    elevation.proto                   (:terrain)
-            │   ├── TileCache.java, Geo.java tiles, sampling; geodesy          (:terrain)
-            │   ├── TerrainLinkService.java  receives ATAK's heights           (:terrain)
-            │   └── TerrainProvider.java     sends ATAK's heights              (ATAK process)
+            │   ├── TerrainService.java       the spec: profiles, LOS, geoid... (:terrain)
+            │   ├── TerrainServiceHost.java   the Android service: the gRPC server (:terrain)
+            │   ├── TileCache.java, Geo.java  block cache, sampling; geodesy  (:terrain)
+            │   ├── ProviderLink.java, Grid.java  ATAK's provider, tile requests (:terrain)
+            │   └── TakElevationProvider.java sends ATAK's heights            (ATAK process)
             │                                tests: app/src/test/.../terrain/
             ├── coverage/                    coverage dialog, the map overlay and its scale
             ├── equipment/                   the equipment manager (":equipment") and its dialog (4.5)
@@ -997,7 +1015,6 @@ LocalServicesTemplate/
             ├── ui/Picker.java               list -> buttons, range -> slider (4.6)
             ├── PickerPreference.java        a settings row holding a Picker (4.6)
             └── localsvc/
-                ├── TerrainProvider.java     ATAK's elevation -> the local services (2.6)
                 └── AllowPackages.java       who may connect (GrpcChannels, equipment manager)
 ```
 
@@ -1010,7 +1027,7 @@ versioned libraries: `com.example:calc-proto` (the generated code: the contract)
 needs the contract:
 
 ```groovy
-implementation 'com.example:calc-proto:2.1.0'    // app/build.gradle
+implementation 'com.example:calc-proto:2.3.0'    // app/build.gradle
 ```
 
 ```
@@ -1057,8 +1074,8 @@ services app:    ../services from source (includeBuild) ──► services-app (
   compiles at Java 17: the plugin, which TAK's signing pipeline builds, uses this library.
   `calc-services` doesn't go into the plugin, so it isn't tied to that pipeline (Part 6).
 - **`CalcService.java`:** see 1.5 and Part 4. It's a stand-in for your real service classes.
-- **`terrain/`** (`TerrainService`, `ElevationService`, `TileCache`, `TerrainLinkService`,
-  `TerrainProvider`) and its tests: see 2.6.
+- **`terrain/`** (`TerrainServiceHost`, `TerrainService`, `TileCache`, `ProviderLink`,
+  `TakElevationProvider`) and its tests: see 2.6.
 - **`services-app/.../TakTerrain.java`:** the Binder channel to the TAK terrain service, for
   the services' Elevation clients (2.6).
 - **`CalcServiceTest.java`** starts a **real** gRPC server and client *in memory* (gRPC's
@@ -1068,14 +1085,14 @@ services app:    ../services from source (includeBuild) ──► services-app (
   - `grpc-binder`: talks to the on-device services;
   - `grpc-okhttp`: talks to remote services over the network.
 
-  It also sets `minSdkVersion 24`, because grpc-binder needs Android 7.0 or newer.
+  It also sets `minSdkVersion 27`: grpc-binder needs Android 7.0, the terrain link's `SharedMemory` 8.1.
 - **`services-app/.../LocalServiceHost.java`** is the Android service in the services app.
   `onCreate()` builds the gRPC server (security policy plus services); `onBind()` returns its
   connection point; `onDestroy()` stops it. Add one `.addService(...)` and one
   `.servicePolicy(...)` line per service.
 - **`AllowPackages.java`:** see 2.4. It's about 15 lines: it looks up the package name of the
   app on the other end and checks it against a list. One copy in each APK.
-- **`TerrainProvider.java`:** see 2.6. Made and stopped with the local channel.
+- **`TakElevationProvider.java`:** see 2.6. Started in the plugin's `onStart()`, stopped in `onStop()`.
 - **`GrpcChannels.java`:** `local(...)` builds a Binder channel to the services app's
   `LocalServiceHost` (`SERVICES_PACKAGE`, `SERVICES_HOST`), and
   `remote("host:port")` builds a network channel. Both deliver callbacks on the UI thread.
@@ -1086,7 +1103,7 @@ services app:    ../services from source (includeBuild) ──► services-app (
   - `rangeBearing()` is a normal call; `optimiseRoute()` and `renderHeatmap()` are the
     streaming calls (Part 4), with `LongCall` and `cancelRunning()` for progress and cancelling;
     `lineOfSight()` uses the terrain link (2.6);
-  - `channel()` also starts a `TerrainProvider` with each local channel;
+  - `onStart()` opens the terrain channel and starts `TakElevationProvider`;
   - `onStop()` stops the terrain link and shuts the channel down.
 - **`proguard-gradle.txt`:** release builds of ATAK plugins rename classes. gRPC looks some of
   its own classes up by name, and protobuf-lite reads message fields by name, so both get keep
@@ -1170,14 +1187,14 @@ On a device:
 4. Check the services app's process and the logs:
    ```bash
    adb shell ps -A | grep com.example.localservices   # appears after the first local call
-   adb logcat -s LocalServiceHost TerrainService TerrainProvider   # "... started"
+   adb logcat -s LocalServiceHost TerrainServiceHost TakElevationProvider   # "... started"
    ```
 5. With some elevation data loaded in ATAK, run **4. Line of sight**: it reports clear or blocked
    between the self marker and the map centre. Force-stop the services app
    (`adb shell am force-stop com.example.localservices`) and run it again: it still works, as it
    doesn't use the services app. Kill `:terrain` instead (debug build: find its pid with
    `adb shell ps -A | grep :terrain`, then
-   `adb shell run-as com.atakmap.android.localsvctemplate.plugin kill <pid>`): `TerrainProvider`
+   `adb shell run-as com.atakmap.android.localsvctemplate.plugin kill <pid>`): `TakElevationProvider`
    logs that it attaches again, and the next call works.
 6. Untick the box and enter a real server's `host:port` to run the same buttons remotely.
 
@@ -1194,10 +1211,10 @@ Process* and pick `com.example.localservices`. Breakpoints in
 | `PERMISSION_DENIED` on local calls | A security check refused the connection (2.4). For another ATAK build, add its package name to `ATAK_PACKAGES` in the services app's `LocalServiceHost`. If you renamed the services app, update `GrpcChannels.SERVICES_PACKAGE`. |
 | `UNAVAILABLE` or `DEADLINE_EXCEEDED` on local calls, and `LocalServiceHost` never logs | The services app isn't installed, or ATAK can't see it (2.3): check `VisibleToAtak` is in its manifest, and `adb shell dumpsys package queries` for ATAK. |
 | `UNAVAILABLE` or `DEADLINE_EXCEEDED` on local calls, and `LocalServiceHost` logs an error | The server didn't start: see the log. |
-| Elevation calls: `UNAVAILABLE: no terrain` | No plugin attached to the terrain link (2.6): ATAK or the plugin isn't running, or `TerrainProvider` can't reach `:terrain`. Check `adb logcat -s TerrainProvider`, and `GetStats().provider_attached`. |
+| Elevation calls: `UNAVAILABLE: no terrain` | No elevation provider registered (2.6): ATAK or the plugin isn't running, or `TakElevationProvider` can't bind to `:terrain`. Check `adb logcat -s TakElevationProvider`, and `GetStats().provider_attached`. |
 | Line of sight `NO_DATA`, or `has_data: false` everywhere | ATAK has no elevation data there. Load DTED/SRTM for the area; `GetStats` shows the no-data posts per grid. |
-| `RESOURCE_EXHAUSTED: the points span N tiles` | The call covers too much ground at that resolution (2.6). Use a larger `resolution_m`, or split it. |
-| Elevation calls slow the first time over an area | Each new tile is fetched from ATAK. `adb shell setprop log.tag.TerrainProvider DEBUG` logs each grid's time; `GetStats` shows `fetch_ms_mean`/`max`. |
+| `RESOURCE_EXHAUSTED: the points span N tiles` | One call covers more than ~512 blocks (~0.5 M km²) of ground (2.6). Split it. |
+| Elevation calls slow the first time over an area | Each new tile is fetched from ATAK. `adb shell setprop log.tag.TakElevationProvider DEBUG` logs each grid's time; `GetStats` shows `fetch_ms_mean`/`max`. |
 | `UNAVAILABLE` on remote calls | Wrong `host:port`, the server is down, or the network blocks the port. |
 | `UNIMPLEMENTED` | The service isn't registered (`addService` missing), or the plugin and the service were built from different `.proto` versions (check the `calc-proto` version against the server's, or the installed services app's, 2.7). |
 | Works in debug, fails in release | A ProGuard keep rule is missing for a library that looks classes up by name; add it in `app/proguard-gradle.txt`. |
@@ -1245,7 +1262,7 @@ Process* and pick `com.example.localservices`. Breakpoints in
 **Changes from the stock `samples/plugintemplate`:**
 - package renamed to `com.atakmap.android.localsvctemplate.plugin`;
 - `compileSdk 34` (36 fails to configure on this machine; 34 matches the other plugins here);
-- `minSdkVersion 24`;
+- `minSdkVersion 27`;
 - `services` build added (standalone; publishes `com.example:calc-proto` and
   `com.example:calc-services`), and the plugin depends on the published `calc-proto`;
 - `services-app` added: the local services as their own APK;

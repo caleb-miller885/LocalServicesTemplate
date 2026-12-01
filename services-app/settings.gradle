@@ -1,0 +1,25 @@
+// The local services app: a standalone Android APK (not an ATAK plugin) that runs the gRPC
+// services on the phone, for the plugin to call over Binder. Its own build, like ../services:
+// it's not part of the plugin's build or the plugin's TAK submission, and it's signed with its
+// own key.
+//
+//   ../gradlew -p services-app assembleDebug        (or installDebug)
+//
+// It builds the services from source (../services), so the app always carries the current
+// service code. The plugin instead uses the published calc-proto library, pinned to a version.
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = 'local-services-app'
+includeBuild('../services')

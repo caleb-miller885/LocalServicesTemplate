@@ -13,7 +13,7 @@ import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageDialog;
 import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageMap;
 import com.atakmap.android.localsvctemplate.plugin.equipment.EquipmentDialog;
 import com.atakmap.android.localsvctemplate.plugin.landing.LandingPane;
-import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainProvider;
+import com.atakmap.android.localsvctemplate.plugin.terrain.TakElevationProvider;
 import com.atakmap.android.localsvctemplate.plugin.model.DetailsProvider;
 import com.atakmap.android.localsvctemplate.plugin.model.NodeDto;
 import com.atakmap.android.localsvctemplate.plugin.model.Registry;
@@ -125,7 +125,7 @@ public class LocalServicesPlugin implements IPlugin {
     // The TAK terrain service (":terrain" process): the Elevation service backed by ATAK's
     // data, for the local services app and the plugin. Up from onStart to onStop.
     private ManagedChannel terrainChannel;
-    private TerrainProvider terrain;   // feeds it ATAK's heights
+    private TakElevationProvider terrain;   // feeds it ATAK's heights
 
     // The long calculation in progress, so Cancel can stop it (null when none is running).
     private ClientCallStreamObserver<?> running;
@@ -188,7 +188,7 @@ public class LocalServicesPlugin implements IPlugin {
         // The TAK terrain service, and ATAK's heights into it. Started now, not on first use: the
         // local services app may call it any time, for any service that needs elevation.
         terrainChannel = GrpcChannels.terrain(pluginContext, mv.getContext());
-        terrain = new TerrainProvider(terrainChannel);
+        terrain = new TakElevationProvider(pluginContext, mv.getContext());
         terrain.start();
 
         // the plugin is starting, add the buttons to the toolbar

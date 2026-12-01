@@ -1,0 +1,42 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- To check who is calling (AllowPackages), this app must be able to see ATAK. A binding
+         app becomes visible on its own, but naming ATAK here doesn't rely on that. -->
+    <queries>
+        <package android:name="com.atakmap.app.civ" />
+        <package android:name="com.atakmap.app.mil" />
+        <!-- The ATAK plugin, whose TAK terrain service this app calls (TakTerrain). -->
+        <package android:name="com.atakmap.android.localsvctemplate.plugin" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name">
+
+        <!-- The gRPC services. exported=true because ATAK (a different app) binds to it; the
+             security policy in LocalServiceHost only lets ATAK in. -->
+        <service
+            android:name=".LocalServiceHost"
+            android:exported="true" />
+
+        <!-- How ATAK gets to see this app (Android 11+ package visibility). The plugin's code
+             runs inside ATAK, so it's ATAK that binds here, and ATAK can only see apps that match
+             its <queries>. One of those is "VIEW, any mime type", which matches this filter.
+             The type is made up, so no real file ever opens here. Without this, the plugin's
+             calls fail with UNAVAILABLE and the bind never reaches this app.
+             Don't use ATAK's other query, com.atakmap.app.component: that's how ATAK finds
+             plugins, and it would try to load this app as one. -->
+        <activity
+            android:name=".VisibleToAtak"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/vnd.example.localservices" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

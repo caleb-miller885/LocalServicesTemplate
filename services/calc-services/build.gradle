@@ -1,0 +1,10 @@
+// The service implementations: plain Java (no Spring, no Android, no ATAK), so the same classes
+// run in the services app on the phone, on a server, and in the PC tests. calc.proto's Calc is an
+// example - replace it with the real services. (Elevation is not here: on the phone it's the ATAK
+// plugin's TAK terrain service; services that need it are given an Elevation client.)
+dependencies {
+    api project(':calc-proto')
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation "io.grpc:grpc-inprocess:$grpcVersion"
+}

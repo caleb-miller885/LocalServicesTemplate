@@ -16,7 +16,7 @@ subprojects {
     // Bump on every .proto or service change, then update the version in app/build.gradle (the
     // plugin) and services-app/build.gradle to match. The plugin and the services app are
     // installed separately, so .proto changes must stay wire-compatible (README.md 2.6).
-    version = '2.1.0'
+    version = '2.3.0'
 
     java {
         sourceCompatibility = JavaVersion.VERSION_17

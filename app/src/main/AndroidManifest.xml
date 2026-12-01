@@ -15,12 +15,12 @@
        <!-- The on-device gRPC services are NOT here: they run in their own app
             (services-app/, package com.example.localservices). See GrpcChannels.local. -->
 
-       <!-- The TAK terrain service (terrain/TerrainService): the Elevation gRPC service, backed by
+       <!-- The TAK terrain service (terrain/TerrainServiceHost): the Elevation gRPC service, backed by
             ATAK's elevation data, for the local services app (and the plugin) to call. Its own
             process, ":terrain", like the equipment manager. exported=true because other apps bind
             to it (ATAK's process, the services app); its security policy only lets those in. -->
        <service
-           android:name=".terrain.TerrainService"
+           android:name=".terrain.TerrainServiceHost"
            android:process=":terrain"
            android:exported="true" />
 

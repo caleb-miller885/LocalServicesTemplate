@@ -1,0 +1,49 @@
+plugins {
+    id 'com.android.application' version '8.13.0'
+}
+
+android {
+    namespace 'com.example.localservices'
+    compileSdk 34
+
+    defaultConfig {
+        // The plugin binds to this package and class name (GrpcChannels.SERVICES_PACKAGE): if
+        // you change it, change it there too.
+        applicationId 'com.example.localservices'
+        minSdk 24       // grpc-binder needs Android 7.0+
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    compileOptions {
+        // Not tied to the plugin's toolchain. Raising this is fine as far as Gradle goes, but
+        // the phone must still have every Java API the code uses: Android only has the Java
+        // library classes its own API level includes (plus what desugaring adds).
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        release {
+            // No shrinking: gRPC and protobuf-lite look classes and fields up by name. If you turn
+            // it on, copy the gRPC / protobuf keep rules from ../app/proguard-gradle.txt.
+            minifyEnabled false
+            // Sign release builds with your own key (signingConfigs). The plugin trusts this
+            // app by package name (README.md 2.4) - pin the certificate too for production.
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += ['META-INF/INDEX.LIST', 'META-INF/io.netty.versions.properties']
+        }
+    }
+}
+
+dependencies {
+    // The service implementations (and through them, calc-proto). From ../services, source.
+    implementation 'com.example:calc-services:2.3.0'
+    // The gRPC server end of Binder.
+    implementation 'io.grpc:grpc-binder:1.84.0'
+}
