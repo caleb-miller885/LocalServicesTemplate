@@ -20,7 +20,7 @@ import io.grpc.okhttp.OkHttpChannelBuilder;
  *
  *   ManagedChannel channel = local ? GrpcChannels.local(atakContext)
  *                                  : GrpcChannels.remote("10.0.0.5:9090");
- *   CalcGrpc.CalcStub calc = CalcGrpc.newStub(channel);
+ *   PropagationGrpc.PropagationStub propagation = PropagationGrpc.newStub(channel);
  *
  * Replies (StreamObserver onNext/onError/onCompleted) arrive on the UI thread, so they can update
  * views directly - just don't do heavy work in them.
@@ -34,7 +34,7 @@ public final class GrpcChannels {
 
     private static final Executor UI_THREAD = new Handler(Looper.getMainLooper())::post;
 
-    /** Largest reply accepted. gRPC's default is 4 MB; image results (Calc.RenderHeatmap) can be more. */
+    /** Largest reply accepted. gRPC's default is 4 MB; image results (Propagation.Coverage) can be more. */
     public static final int MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
 
     private GrpcChannels() {

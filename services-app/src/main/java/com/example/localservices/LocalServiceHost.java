@@ -5,8 +5,10 @@ import android.content.Intent;
 import android.os.IBinder;
 import android.util.Log;
 
-import com.example.calc.CalcService;
-import com.example.calc.proto.CalcGrpc;
+import com.example.elevation.proto.ElevationGrpc;
+import com.example.propagation.PropagationService;
+import com.example.propagation.proto.PropagationGrpc;
+
 import java.io.IOException;
 
 import io.grpc.ManagedChannel;
@@ -46,14 +48,16 @@ public class LocalServiceHost extends Service {
 
         // Child-service clients. Nothing connects until a service makes its first call.
         terrain = TakTerrain.channel(this);
-        // e.g. new PropagationService(ElevationGrpc.newBlockingStub(terrain), ...)
+        // Propagation gets its terrain from the TAK terrain service: the same constructor a
+        // server deployment calls with a network Elevation client.
+        PropagationService propagation = new PropagationService(ElevationGrpc.newBlockingStub(terrain));
 
         server = BinderServerBuilder
                 .forAddress(AndroidComponentAddress.forContext(this), binderReceiver)
                 .securityPolicy(ServerSecurityPolicy.newBuilder() // one line per service
-                        .servicePolicy(CalcGrpc.SERVICE_NAME, atak)
+                        .servicePolicy(PropagationGrpc.SERVICE_NAME, atak)
                         .build())
-                .addService(new CalcService()) // one line per service
+                .addService(propagation) // one line per service
                 .build();
         try {
             server.start();

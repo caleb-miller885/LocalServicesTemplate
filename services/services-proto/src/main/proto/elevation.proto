@@ -1,7 +1,7 @@
 // Elevation: terrain heights, profiles, line of sight and geoid heights.
 //
-// On the device the data is ATAK's (its loaded DTED, SRTM, lidar ...), fetched over the terrain
-// link (terrain.proto) and cached in the services app. Every rpc fails with UNAVAILABLE while
+// On the device this is the ATAK plugin's TAK terrain service: the data is ATAK's (its loaded
+// DTED, SRTM, lidar ...), cached in tiles in the plugin. Every rpc fails with UNAVAILABLE while
 // ATAK isn't attached.
 //
 // Conventions:

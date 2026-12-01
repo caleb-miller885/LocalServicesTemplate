@@ -32,7 +32,7 @@
             android:src="@drawable/ic_action_coverage"
             android:tooltipText="@string/action_coverage" />
 
-        <!-- the calculation examples, as a list to pick from -->
+        <!-- the examples, as a list to pick from -->
         <ImageButton
             android:id="@+id/action_examples"
             style="@style/actionIcon"

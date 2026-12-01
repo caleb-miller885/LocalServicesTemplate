@@ -126,7 +126,7 @@ public final class CoverageMap {
         legend.setVisible(true);
     }
 
-    /** The scale shown in the corner, with the default colours (red strongest .. blue weakest). */
+    /** The scale shown in the corner, with the default colours (yellow strongest .. purple weakest). */
     public void setScale(double strongDbm, double weakDbm) {
         setScale(strongDbm, weakDbm, CoverageLegend.DEFAULT_COLOURS);
     }

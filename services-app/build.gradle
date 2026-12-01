@@ -42,8 +42,8 @@ android {
 }
 
 dependencies {
-    // The service implementations (and through them, calc-proto). From ../services, source.
-    implementation 'com.example:calc-services:2.3.0'
+    // The service implementations (and through them, services-proto). From ../services, source.
+    implementation 'com.example:services-impl:3.0.0'
     // The gRPC server end of Binder.
     implementation 'io.grpc:grpc-binder:1.84.0'
 }

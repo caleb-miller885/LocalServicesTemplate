@@ -32,28 +32,21 @@ import com.atakmap.app.SettingsActivity;
 import com.atakmap.app.preferences.ToolsPreferenceFragment;
 import com.atakmap.coremap.maps.coords.GeoBounds;
 import com.atakmap.coremap.maps.coords.GeoPoint;
-import com.example.calc.proto.CalcGrpc;
-import com.example.calc.proto.HeatmapImage;
-import com.example.calc.proto.LatLon;
-import com.example.calc.proto.OptimiseRouteRequest;
-import com.example.calc.proto.OptimiseRouteResult;
-import com.example.calc.proto.OptimiseRouteUpdate;
-import com.example.calc.proto.Progress;
-import com.example.calc.proto.RangeBearingRequest;
-import com.example.calc.proto.RangeBearingResult;
-import com.example.calc.proto.RenderHeatmapRequest;
-import com.example.calc.proto.RenderHeatmapUpdate;
 import com.example.elevation.proto.ElevationGrpc;
 import com.example.elevation.proto.LosRequest;
 import com.example.elevation.proto.LosResponse;
+import com.example.propagation.proto.CoverageRequest;
+import com.example.propagation.proto.CoverageResult;
+import com.example.propagation.proto.CoverageUpdate;
+import com.example.propagation.proto.Progress;
+import com.example.propagation.proto.PropagationGrpc;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
-import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import gov.tak.api.plugin.IPlugin;
@@ -84,11 +77,10 @@ public class LocalServicesPlugin implements IPlugin {
     private ZoneToolbar zoneToolbar;
 
     // Every node, waypoint and zone (model/), the details-page section that shows them, and the
-    // map groups the demo nodes and the route's waypoints live in.
+    // map group the demo nodes live in.
     private final Registry registry = new Registry();
     private DetailsProvider detailsProvider;
     private MapGroup nodeGroup;
-    private MapGroup waypointGroup;
 
     // One listener feeds the registry. A node, waypoint or zone is recognised by its flag
     // (NodeDto.KEY_IS_NODE, WaypointDto.KEY_IS_WAYPOINT, ZoneDto.Kind's keys); anything else is
@@ -116,7 +108,7 @@ public class LocalServicesPlugin implements IPlugin {
     private ProgressBar progressBar;
     private LandingPane landing;
 
-    // The image from 3., drawn on the map (null until the first result).
+    // The coverage map from the propagation service, drawn on the map.
     private CoverageMap coverage;   // the one coverage map on the map, with its dBm scale
 
     // The current connection, and which address it is for ("local" or "host:port").
@@ -202,7 +194,7 @@ public class LocalServicesPlugin implements IPlugin {
                 pluginContext.getString(R.string.app_name),
                 pluginContext.getString(R.string.pref_tool_summary),
                 LocalServicesPreferenceFragment.KEY, pluginContext.getDrawable(R.drawable.ic_launcher),
-                new LocalServicesPreferenceFragment(pluginContext, this::calc)));
+                new LocalServicesPreferenceFragment(pluginContext)));
     }
 
     @Override
@@ -234,10 +226,6 @@ public class LocalServicesPlugin implements IPlugin {
         if (nodeGroup != null) {
             mv.getRootGroup().removeGroup(nodeGroup);
             nodeGroup = null;
-        }
-        if (waypointGroup != null) {
-            mv.getRootGroup().removeGroup(waypointGroup);
-            waypointGroup = null;
         }
         registry.clear();
         zoneToolbar.dispose();
@@ -285,8 +273,14 @@ public class LocalServicesPlugin implements IPlugin {
     private void bindViews(View view) {
         MapView mv = MapView.getMapView();
         view.findViewById(R.id.action_zones).setOnClickListener(v -> ZoneToolbar.toggle());
-        view.findViewById(R.id.action_coverage).setOnClickListener(v ->
-                CoverageDialog.show(mv, registry.selectedNodes(), this::renderCoverage));
+        view.findViewById(R.id.action_coverage).setOnClickListener(v -> {
+            List<NodeDto> nodes = registry.selectedNodes();
+            List<GeoPoint> sites = new ArrayList<>();
+            for (NodeDto n : nodes)
+                sites.add(n.marker.getPoint());
+            CoverageDialog.show(mv, nodes.size() == 1 ? nodes.get(0).callsign() : nodes.size() + " nodes",
+                    sites, this::coverage);
+        });
         view.findViewById(R.id.action_examples).setOnClickListener(v -> showExamples());
         view.findViewById(R.id.action_settings).setOnClickListener(v ->
                 SettingsActivity.start(LocalServicesPreferenceFragment.KEY, null));
@@ -307,21 +301,17 @@ public class LocalServicesPlugin implements IPlugin {
         addSampleNodes();   // the map listener files them, which updates the landing pane
     }
 
-    /** The calculation examples (calc.proto), as a list to pick from. */
+    /** The examples, as a list to pick from. */
     private void showExamples() {
-        String[] names = { pluginContext.getString(R.string.range_bearing),
-                pluginContext.getString(R.string.optimise_route),
-                pluginContext.getString(R.string.render_heatmap),
+        String[] names = { pluginContext.getString(R.string.coverage_centre),
                 pluginContext.getString(R.string.line_of_sight) };
-        new AlertDialog.Builder(MapView.getMapView().getContext())
-                .setTitle(pluginContext.getString(R.string.calc_examples))
+        MapView mv = MapView.getMapView();
+        new AlertDialog.Builder(mv.getContext())
+                .setTitle(pluginContext.getString(R.string.examples))
                 .setItems(names, (d, which) -> {
                     if (which == 0)
-                        rangeBearing();
-                    else if (which == 1)
-                        optimiseRoute();
-                    else if (which == 2)
-                        renderHeatmap();
+                        CoverageDialog.show(mv, "map centre",
+                                Collections.singletonList(mv.getCenterPoint().get()), this::coverage);
                     else
                         lineOfSight();
                 })
@@ -370,28 +360,6 @@ public class LocalServicesPlugin implements IPlugin {
         nodeGroup.addItem(m);
     }
 
-    /**
-     * The optimised route from 2. as waypoint markers, replacing the last route's. The map
-     * listener files each one in the registry.
-     */
-    private void placeWaypoints(List<LatLon> points, OptimiseRouteResult r) {
-        MapView mv = MapView.getMapView();
-        if (waypointGroup == null)
-            waypointGroup = mv.getRootGroup().addGroup("Route");
-        waypointGroup.clearItems();   // ITEM_REMOVED for each: they leave the registry
-        for (int i = 0; i < r.getOrderCount(); i++) {
-            LatLon p = points.get(r.getOrder(i));
-            Marker m = new Marker(new GeoPoint(p.getLat(), p.getLon()),
-                    "localsvctemplate.waypoint." + UUID.randomUUID());
-            m.setType("b-m-p-w");   // ATAK's waypoint type
-            m.setTitle(i == 0 ? "WP 1 (start)" : "WP " + (i + 1));
-            m.setMetaBoolean("nevercot", true);
-            m.setMetaString(WaypointDto.KEY_IS_WAYPOINT, "true");
-            m.setMetaInteger(WaypointDto.KEY_ORDER, i);
-            waypointGroup.addItem(m);
-        }
-    }
-
     private static GeoPoint offset(GeoPoint c, double dLat, double dLon) {
         return new GeoPoint(c.getLatitude() + dLat, c.getLongitude() + dLon);
     }
@@ -418,10 +386,10 @@ public class LocalServicesPlugin implements IPlugin {
         return channel;
     }
 
-    /** The client for the Calc service. The only difference between local and remote is the
-     *  channel it uses. Another service on the same server: XxxGrpc.newStub(channel()). */
-    private CalcGrpc.CalcStub calc() {
-        return CalcGrpc.newStub(channel());
+    /** The client for the Propagation service. The only difference between local and remote is
+     *  the channel it uses. Another service on the same server: XxxGrpc.newStub(channel()). */
+    private PropagationGrpc.PropagationStub propagation() {
+        return PropagationGrpc.newStub(channel());
     }
 
     // Each call: build the request, then pass a StreamObserver that receives the reply - the gRPC
@@ -429,39 +397,6 @@ public class LocalServicesPlugin implements IPlugin {
     //
     // withWaitForReady() = if the service isn't reachable yet (e.g. the local one is still
     // starting), wait for it instead of failing straight away. withDeadlineAfter() caps the wait.
-
-    // ---- calculation examples: the three shapes of the old REST API (see calc.proto) ---------
-
-    /** 1. Was a plain POST returning JSON. Now a normal call: request in, answer out. */
-    private void rangeBearing() {
-        MapView mapView = MapView.getMapView();
-        Marker self = mapView.getSelfMarker();
-        GeoPoint from = self != null ? self.getPoint() : mapView.getCenterPoint().get();
-        GeoPoint to = mapView.getCenterPoint().get();
-        RangeBearingRequest request = RangeBearingRequest.newBuilder()
-                .setFrom(latLon(from))
-                .setTo(latLon(to))
-                .build();
-
-        show("range/bearing self -> map centre...");
-        calc().withWaitForReady().withDeadlineAfter(5, TimeUnit.SECONDS)
-                .rangeBearing(request, new StreamObserver<RangeBearingResult>() {
-                    @Override
-                    public void onNext(RangeBearingResult reply) {
-                        show(String.format(Locale.US, "range/bearing -> %.0f m at %.1f\u00b0",
-                                reply.getRangeM(), reply.getBearingDeg()));
-                    }
-
-                    @Override
-                    public void onError(Throwable t) {
-                        showError("range/bearing", t);
-                    }
-
-                    @Override
-                    public void onCompleted() {
-                    }
-                });
-    }
 
     /**
      * Line of sight, self -> map centre (elevation.proto), from the TAK terrain service: on this
@@ -520,94 +455,29 @@ public class LocalServicesPlugin implements IPlugin {
     }
 
     /**
-     * 2. Was POST /optimise, then polling GET /optimise/{id} until the JSON result was ready.
-     * Now one streaming call: Progress messages arrive while the server works, then the result,
-     * then onCompleted. No job id and no polling. Cancel button = cancel the call.
+     * A coverage map (propagation.proto): one streaming call. Progress arrives while the service
+     * fetches terrain and runs Longley-Rice, then the image and what it took. Cancel = cancel the
+     * call, which stops the service's work too.
      */
-    private void optimiseRoute() {
-        // 30 made-up points within ~5 km of the map centre; the first is the start.
-        GeoPoint centre = MapView.getMapView().getCenterPoint().get();
-        Random random = new Random();
-        OptimiseRouteRequest.Builder request = OptimiseRouteRequest.newBuilder()
-                .setSimulateMs(100);   // demo only: makes the ~20 progress steps take ~2 s
-        // the algorithm and its settings chosen in the plugin's settings
-        LocalServicesPreferenceFragment.applyTo(MapView.getMapView().getContext(), request);
-        for (int i = 0; i < 30; i++)
-            request.addPoints(LatLon.newBuilder()
-                    .setLat(centre.getLatitude() + (random.nextDouble() - 0.5) * 0.09)
-                    .setLon(centre.getLongitude() + (random.nextDouble() - 0.5) * 0.09));
-
-        startLong("optimise route...");
-        // A deadline sized for the job: long calculations need far longer than normal calls.
-        calc().withWaitForReady().withDeadlineAfter(2, TimeUnit.MINUTES)
-                .optimiseRoute(request.build(), new LongCall<OptimiseRouteRequest, OptimiseRouteUpdate>("optimise route") {
+    private void coverage(CoverageRequest request) {
+        startLong("coverage...");
+        propagation().withWaitForReady().withDeadlineAfter(10, TimeUnit.MINUTES)
+                .coverage(request, new LongCall<CoverageRequest, CoverageUpdate>("coverage") {
                     @Override
-                    public void onNext(OptimiseRouteUpdate update) {
+                    public void onNext(CoverageUpdate update) {
                         if (update.hasProgress()) {
                             showProgress(update.getProgress());
                         } else if (update.hasResult()) {
-                            OptimiseRouteResult r = update.getResult();
-                            placeWaypoints(request.getPointsList(), r);
+                            CoverageResult r = update.getResult();
+                            showCoverage(r);
                             show(String.format(Locale.US,
-                                    "optimise route -> %.0f m (was %.0f m)\norder: %s",
-                                    r.getLengthM(), r.getInitialLengthM(), r.getOrderList()));
-                        }
-                    }
-                });
-    }
-
-    /**
-     * 3. Was POST /render, polling, then GET of the image bytes (several MB). Now one streaming
-     * call, as 2: Progress while it renders, then the result with the image file as bytes and
-     * the area it covers. The image can be over gRPC's 4 MB default, so GrpcChannels raises the
-     * limit. Here it stands in for a coverage map: the result is drawn on the map.
-     */
-    private void renderHeatmap() {
-        // a 10 km square around the map centre
-        GeoPoint centre = MapView.getMapView().getCenterPoint().get();
-        double dLat = 5000 / 111_320.0;
-        double dLon = dLat / Math.cos(Math.toRadians(centre.getLatitude()));
-        render(heatmapRequest(new GeoBounds(centre.getLatitude() + dLat, centre.getLongitude() - dLon,
-                centre.getLatitude() - dLat, centre.getLongitude() + dLon)).build());
-    }
-
-    /**
-     * The coverage dialog's Generate: the same call, over the dialog's area, with the ticked
-     * nodes as the transmitters and the dialog's frequency and range.
-     */
-    private void renderCoverage(List<NodeDto> nodes, double freqMhz, double rangeM, GeoBounds area) {
-        RenderHeatmapRequest.Builder request = heatmapRequest(area)
-                .setFrequencyMhz(freqMhz)
-                .setRangeM(rangeM);
-        for (NodeDto n : nodes)
-            request.addSites(latLon(n.marker.getPoint()));
-        render(request.build());
-    }
-
-    private static RenderHeatmapRequest.Builder heatmapRequest(GeoBounds area) {
-        return RenderHeatmapRequest.newBuilder()
-                .setWidth(1024).setHeight(1024)
-                .setSeed(System.currentTimeMillis())
-                .setSimulateMs(50)   // demo only
-                .setBounds(com.example.calc.proto.GeoBounds.newBuilder()
-                        .setNorth(area.getNorth()).setSouth(area.getSouth())
-                        .setEast(area.getEast()).setWest(area.getWest()));
-    }
-
-    private void render(RenderHeatmapRequest request) {
-        startLong("render heatmap...");
-        calc().withWaitForReady().withDeadlineAfter(5, TimeUnit.MINUTES)
-                .renderHeatmap(request, new LongCall<RenderHeatmapRequest, RenderHeatmapUpdate>("render heatmap") {
-                    @Override
-                    public void onNext(RenderHeatmapUpdate update) {
-                        if (update.hasProgress()) {
-                            showProgress(update.getProgress());
-                        } else if (update.hasResult()) {
-                            HeatmapImage r = update.getResult();
-                            byte[] file = r.getData().toByteArray();
-                            showCoverage(file, r.getBounds());
-                            show(String.format(Locale.US, "render heatmap -> %dx%d %s, %d KB, on the map",
-                                    r.getWidth(), r.getHeight(), r.getMimeType(), file.length / 1024));
+                                    "coverage -> %d%% covered, %dx%d px, %.1f s\n"
+                                            + "%,d profiles (%,d pts), terrain %.1f s, %,d ITM %.1f s (%d workers)%s",
+                                    r.getCoveredPct(), r.getWidth(), r.getHeight(), r.getTotalMs() / 1000,
+                                    r.getProfiles(), r.getProfilePoints(), r.getTerrainMs() / 1000,
+                                    r.getItmCalls(), r.getItmMs() / 1000, r.getWorkers(),
+                                    r.getNoDataPoints() > 0 ? String.format(Locale.US,
+                                            ", %,d pts no data", r.getNoDataPoints()) : ""));
                         }
                     }
                 });
@@ -619,11 +489,14 @@ public class LocalServicesPlugin implements IPlugin {
      * Puts the image on the map as an ATAK image overlay, replacing the previous one. Tap its
      * outline for ATAK's radial (delete, show/hide, transparency...); send it from Overlay Manager.
      */
-    private void showCoverage(byte[] png, com.example.calc.proto.GeoBounds b) {
+    private void showCoverage(CoverageResult r) {
         if (coverage == null)
             return;   // stopped
+        com.example.propagation.proto.GeoBounds b = r.getBounds();
         try {
-            coverage.show(png, new GeoBounds(b.getNorth(), b.getWest(), b.getSouth(), b.getEast()));
+            coverage.setScale(r.getStrongestDbm(), r.getWeakestDbm());
+            coverage.show(r.getData().toByteArray(),
+                    new GeoBounds(b.getNorth(), b.getWest(), b.getSouth(), b.getEast()));
         } catch (IOException e) {
             show("coverage map failed: " + e.getMessage());
         }
@@ -684,10 +557,6 @@ public class LocalServicesPlugin implements IPlugin {
     private void cancelRunning() {
         if (running != null)
             running.cancel("cancelled by user", null);
-    }
-
-    private static LatLon latLon(GeoPoint p) {
-        return LatLon.newBuilder().setLat(p.getLatitude()).setLon(p.getLongitude()).build();
     }
 
     /** gRPC errors carry a Status: a code (NOT_FOUND, UNAVAILABLE, DEADLINE_EXCEEDED, ...) and a

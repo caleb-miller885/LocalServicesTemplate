@@ -12,10 +12,11 @@ way; only the *connection* changes.
   services app*), and the plugin talks to it over Android Binder, without touching the network.
   Services that need ground elevation get it from ATAK through the plugin (2.6).
 
-The service in this template, "Calc", is a small stand-in so the whole path can be built,
-tested and demonstrated. It has one example of each kind of endpoint the old REST calculation API
-had: a plain request/answer, a long calculation returning data, and a long calculation returning
-a multi-MB image. You replace it with the real services; see
+The service in this template, **Propagation**, makes radio coverage maps: Longley-Rice (ITM)
+over terrain profiles from the TAK terrain service, returned to the plugin as an image drawn on
+the map (Part 4). It's a basic but real implementation, so the whole path (plugin → services app
+→ TAK terrain service → ATAK's elevation data and back) can be built, tested and timed over
+different areas. The services team's own services replace or join it; see
 [Part 6](#part-6-plugging-in-the-real-services).
 
 This README assumes you know ATAK plugin development but have **never used gRPC**. Read it top
@@ -24,7 +25,7 @@ to bottom the first time.
 - [Part 1: gRPC from zero](#part-1-grpc-from-zero)
 - [Part 2: How this template works](#part-2-how-this-template-works)
 - [Part 3: Following one call end to end](#part-3-following-one-call-end-to-end)
-- [Part 4: The calculation examples (REST shapes → gRPC)](#part-4-the-calculation-examples-rest-shapes--grpc)
+- [Part 4: The services: coverage maps and equipment](#part-4-the-services-coverage-maps-and-equipment)
 - [Part 5: The files, one by one](#part-5-the-files-one-by-one)
 - [Part 6: Plugging in the real services](#part-6-plugging-in-the-real-services)
 - [Part 7: Building, testing, and trying it on a device](#part-7-building-testing-and-trying-it-on-a-device)
@@ -34,13 +35,12 @@ to bottom the first time.
 _________________________________________________________________
 STATUS
 
-Template. The service tests pass on a PC (including streaming, cancellation, a 4 MB+ image, and
-the terrain link round trip). The plugin's debug and release APKs build against the ATAK 5.7.0
-CIV SDK with gRPC 1.84.0, using the services' contract as a published library
-(`com.example:calc-proto:2.3.0` from Maven local); the plugin APK no longer contains the service
-code. The local services app (`services-app/`) builds as its own APK. **The split into two APKs
-(binding across apps, package visibility, the terrain link on real elevation data) has not yet
-been run on a device.**
+Template. The plugin's unit tests (terrain service, terrain link, pickers) pass on a PC. The
+plugin builds against the ATAK 5.7.0 CIV SDK with gRPC 1.84.0, using the services' contract as a
+published library (`com.example:services-proto:3.0.0` from Maven local); the local services app
+(`services-app/`) builds as its own APK. **Run end to end on an Android emulator** (ATAK 5.7.0
+CIV, both APKs, real SRTM 1" data converted to DTED2 around Adelaide): a 10 km coverage map at
+30 m cells takes ~8 s. **Not yet run on a real device.**
 
 _________________________________________________________________
 POINT OF CONTACTS
@@ -64,14 +64,14 @@ Android 8.1 (API 27) or newer: grpc-binder needs 7.0, and the terrain link's sha
 _________________________________________________________________
 COMPILATION
 
-    ./gradlew -p services test publishToMavenLocal   # test the services, publish calc-proto + calc-services
+    ./gradlew -p services build publishToMavenLocal  # build the services, publish services-proto + services-impl
     ./gradlew -p services-app assembleDebug          # the local services app: services-app/build/outputs/apk/debug/
     ./gradlew assembleCivDebug          # the plugin: app/build/outputs/apk/civ/debug/
     ./gradlew assembleCivRelease        # always test a release build too (see Part 8)
 
-Three builds. The services build publishes the contract (`calc-proto`) and the implementations
-(`calc-services`); the plugin depends on the contract only and never runs protoc; the services
-app builds the services from source. Publish the services before the first plugin build (Part 5).
+Three builds. The services build publishes the contract (`services-proto`) and the
+implementations (`services-impl`); the plugin depends on the contract only and never runs protoc;
+the services app builds the services from source. Publish the services before the first plugin build (Part 5).
 
 _________________________________________________________________
 DEVELOPER NOTES
@@ -80,19 +80,19 @@ DEVELOPER NOTES
 
 ## 1.1 The problem gRPC solves
 
-With a REST API you agree on URLs and JSON. For example, "POST `/api/range-bearing` with two
-positions returns the range and bearing as JSON". Nothing enforces that agreement. Each side writes
+With a REST API you agree on URLs and JSON. For example, "POST `/api/profile` with a path
+returns the terrain heights along it as JSON". Nothing enforces that agreement. Each side writes
 its own model classes and hopes they match, and a typo in a field name shows up only at runtime.
 
 **gRPC replaces the URLs and JSON with functions.** You write the list of functions a service
 offers, and the data they take and return, in one file. A tool then *generates* the matching
 Java code for both the server and the client. The client calls what looks like an ordinary
-method, `rangeBearing(request)`, and gRPC handles sending it to the server and bringing the
+method, `getProfile(request)`, and gRPC handles sending it to the server and bringing the
 answer back.
 
 | REST | gRPC |
 |---|---|
-| URL + HTTP method (`POST /api/range-bearing`) | a function name (`RangeBearing`) |
+| URL + HTTP method (`POST /api/profile`) | a function name (`GetProfile`) |
 | JSON bodies | **protobuf** messages: compact binary, generated classes |
 | Retrofit interface you write by hand | client **stub** generated for you |
 | Spring `@RestController` | a class extending the generated **ImplBase** |
@@ -103,32 +103,30 @@ answer back.
 
 ## 1.2 The `.proto` file: the contract
 
-Everything starts from a `.proto` file (Protocol Buffers). This template's is
-`services/src/main/proto/calc.proto`. Shortened:
+Everything starts from a `.proto` file (Protocol Buffers). This template has two, in
+`services/services-proto/src/main/proto/`: `elevation.proto` (terrain, 2.6) and
+`propagation.proto` (coverage maps, Part 4). Shortened:
 
 ```proto
 syntax = "proto3";
-package calc;
+package elevation;
 
-option java_package = "com.example.calc.proto";    // Java package for the generated classes
-option java_multiple_files = true;                  // one .java file per message
+option java_package = "com.example.elevation.proto";   // Java package for the generated classes
+option java_multiple_files = true;                     // one .java file per message
 
-service Calc {                                       // the service: a list of functions ("rpcs")
-  rpc RangeBearing (RangeBearingRequest) returns (RangeBearingResult);
-  rpc OptimiseRoute (OptimiseRouteRequest) returns (stream OptimiseRouteUpdate);  // "stream", see 1.7
+service Elevation {                                     // the service: a list of functions ("rpcs")
+  rpc GetProfile (ProfileRequest) returns (ProfileResponse);
+  rpc BulkProfile (BulkProfileRequest) returns (stream ProfileResponse);   // "stream", see 1.7
 }
 
-message LatLon {                                     // a message: a data structure
-  double lat = 1;                                    // type, name, and a field NUMBER
+message LatLon {                                        // a message: a data structure
+  double lat = 1;                                       // type, name, and a field NUMBER
   double lon = 2;
 }
 
-message RangeBearingRequest { LatLon from = 1; LatLon to = 2; }   // messages can contain messages
-message RangeBearingResult { double range_m = 1; double bearing_deg = 2; }
-
-message OptimiseRouteRequest {
-  repeated LatLon points = 1;                        // "repeated" = a list
-  int32 iterations = 2;
+message ProfileRequest {
+  repeated LatLon waypoints = 1;                        // "repeated" = a list; messages hold messages
+  int32 max_points = 2;
 }
 ```
 
@@ -146,36 +144,36 @@ What to notice:
 
 When the **services** are built, the **Gradle protobuf plugin** runs the protobuf compiler
 (`protoc`) on each `.proto` file and produces Java source. You never edit or commit the
-generated code; it lives under `services/calc-proto/build/generated/` and is published inside
-the `com.example:calc-proto` library. The plugin gets it from that library, so the plugin's own
-build has no protoc step. From `calc.proto` you get:
+generated code; it lives under `services/services-proto/build/generated/` and is published
+inside the `com.example:services-proto` library. The plugin gets it from that library, so the
+plugin's own build has no protoc step. From `elevation.proto` you get:
 
-- **Message classes** (`LatLon`, `RangeBearingRequest`, ...). These are immutable. You build them
+- **Message classes** (`LatLon`, `ProfileRequest`, ...). These are immutable. You build them
   with a builder and read them with getters:
   ```java
   LatLon here = LatLon.newBuilder().setLat(-34.9).setLon(138.6).build();
   double lat = here.getLat();            // unset fields return defaults (0 / ""), never null
-  List<LatLon> points = request.getPointsList();
+  List<LatLon> path = request.getWaypointsList();
   ```
-- **`CalcGrpc`,** a class holding both halves of the service:
-  - `CalcGrpc.CalcImplBase`: the **server** base class. You extend it and fill in one method
-    per rpc.
-  - `CalcGrpc.newStub(channel)`: the **client**. Calling a method on it sends the request.
+- **`ElevationGrpc`,** a class holding both halves of the service:
+  - `ElevationGrpc.ElevationImplBase`: the **server** base class. You extend it and fill in
+    one method per rpc.
+  - `ElevationGrpc.newStub(channel)`: the **client**. Calling a method on it sends the request.
     There's also `newBlockingStub(channel)`, which waits for the answer; use it only off the
-    UI thread (the tests use it).
-  - `CalcGrpc.SERVICE_NAME` (`"calc.Calc"`): the service's full name, used in the security
-    setup.
+    UI thread (the propagation service's workers use it).
+  - `ElevationGrpc.SERVICE_NAME` (`"elevation.Elevation"`): the service's full name, used in
+    the security setup.
 
-**What is *not* generated: the service logic.** `CalcImplBase` is empty: every method just
-answers `UNIMPLEMENTED`. The code that actually calculates is the class that extends it
-(`CalcService`, 1.5). So:
+**What is *not* generated: the service logic.** `ElevationImplBase` is empty: every method just
+answers `UNIMPLEMENTED`. The code that actually works is the class that extends it
+(`TerrainService` for Elevation, `PropagationService` for Propagation; 1.5). So:
 
 | To use the services... | You need in `services/` |
 |---|---|
 | **remotely** only | just the `.proto` files |
 | **on the device** as well | the `.proto` files **and** the service implementation classes |
 
-**Importing existing `.proto` files is just copying them into `services/src/main/proto/`.**
+**Importing existing `.proto` files is just copying them into `services/services-proto/src/main/proto/`.**
 The next services build generates the Java, and publishing it hands the result to the plugin.
 
 ## 1.4 Protobuf "lite" versus "full"
@@ -201,7 +199,7 @@ files containing `extend google.protobuf.FieldOptions`, which import
 `google/protobuf/descriptor.proto`; SAPIENT's `proto_options.proto` is an example. Lite has no
 Java for `descriptor.proto`, so generating those files fails with
 `Import "google/protobuf/descriptor.proto" was not found`. Put the options file in
-`services/src/main/proto-include/` instead of `src/main/proto/`. Files there can be imported
+`services/services-proto/src/main/proto-include/` instead of `src/main/proto/`. Files there can be imported
 but get no generated code, and `descriptor.proto` is already provided there. The options are
 only annotations and aren't needed at runtime. This was tested with the full SAPIENT BSI Flex 335
 v2.0 set: all 63 message classes generated and compiled.
@@ -209,22 +207,20 @@ v2.0 set: all 63 message classes generated and compiled.
 ## 1.5 The server side: implementing a service
 
 A service is a class that extends the generated `ImplBase` and overrides one method per rpc.
-From `services/src/main/java/com/example/calc/CalcService.java`:
+From `TerrainService` (the plugin's `terrain/`):
 
 ```java
-public class CalcService extends CalcGrpc.CalcImplBase {
+public class TerrainService extends ElevationGrpc.ElevationImplBase {
 
     @Override
-    public void rangeBearing(RangeBearingRequest request, StreamObserver<RangeBearingResult> reply) {
-        if (!request.hasFrom() || !request.hasTo()) {
-            reply.onError(Status.INVALID_ARGUMENT.withDescription("from and to are required").asRuntimeException());
-            return;
+    public void getProfile(ProfileRequest request, StreamObserver<ProfileResponse> reply) {
+        try {
+            checkProfile(request, "");                        // bad input: INVALID_ARGUMENT
+            reply.onNext(profile(request, deadline()));       // send the answer...
+            reply.onCompleted();                              // ...and say "that's all"
+        } catch (StatusException e) {
+            reply.onError(e);                                 // or send an error instead
         }
-        reply.onNext(RangeBearingResult.newBuilder()
-                .setRangeM(distanceM(request.getFrom(), request.getTo()))
-                .setBearingDeg(bearingDeg(request.getFrom(), request.getTo()))
-                .build());     // send the answer...
-        reply.onCompleted();   // ...and say "that's all"
     }
 }
 ```
@@ -237,8 +233,8 @@ answer into it:
 It looks odd at first, but it's the same shape for single answers and for streams (1.7), which
 is why gRPC uses it.
 
-On the server, Spring registers this class with an `@GrpcService` annotation. That's the only
-Spring-specific part, which is why the same class can run on the phone.
+On a server, Spring registers a class like this with an `@GrpcService` annotation. That's the
+only Spring-specific part, which is why the same class can run on the phone.
 
 ## 1.6 The client side: channels, stubs, and observers
 
@@ -251,17 +247,17 @@ ManagedChannel channel = OkHttpChannelBuilder.forTarget("10.0.0.5:9090").usePlai
 **A stub** is the generated client that uses a channel. It's cheap, so make one whenever you like:
 
 ```java
-CalcGrpc.CalcStub calc = CalcGrpc.newStub(channel);
+ElevationGrpc.ElevationStub elevation = ElevationGrpc.newStub(channel);
 ```
 
 **Calling a method** is like Retrofit's `enqueue`. You pass the request plus a `StreamObserver`,
 which is gRPC's `Callback`:
 
 ```java
-calc.rangeBearing(request, new StreamObserver<RangeBearingResult>() {
-    @Override public void onNext(RangeBearingResult reply) { /* the answer arrives here              */ }
-    @Override public void onError(Throwable t)             { /* failed - see 1.8 for reading the error */ }
-    @Override public void onCompleted()                    { /* the server is done (after onNext)      */ }
+elevation.getProfile(request, new StreamObserver<ProfileResponse>() {
+    @Override public void onNext(ProfileResponse reply) { /* the answer arrives here              */ }
+    @Override public void onError(Throwable t)          { /* failed - see 1.8 for reading the error */ }
+    @Override public void onCompleted()                 { /* the server is done (after onNext)      */ }
 });
 ```
 
@@ -281,14 +277,14 @@ update views directly, just like Retrofit callbacks. Don't do heavy work in them
 
 ## 1.7 Streaming: replacing polling
 
-With `returns (stream OptimiseRouteUpdate)`, the server can send **many** replies on one call,
-over as long as it likes. The client's `onNext` is called once per message, as each one arrives:
+With `returns (stream CoverageUpdate)`, the server can send **many** replies on one call, over
+as long as it likes. The client's `onNext` is called once per message, as each one arrives:
 
 ```java
-calc.optimiseRoute(request, new StreamObserver<OptimiseRouteUpdate>() {
-    @Override public void onNext(OptimiseRouteUpdate u) { /* called for EVERY message: progress, then the result */ }
-    @Override public void onError(Throwable t)          { /* the call failed or was cancelled                  */ }
-    @Override public void onCompleted()                 { /* the server ended the stream: the job is done      */ }
+propagation.coverage(request, new StreamObserver<CoverageUpdate>() {
+    @Override public void onNext(CoverageUpdate u) { /* called for EVERY message: progress, then the result */ }
+    @Override public void onError(Throwable t)     { /* the call failed or was cancelled                  */ }
+    @Override public void onCompleted()            { /* the server ended the stream: the job is done      */ }
 });
 ```
 
@@ -315,10 +311,11 @@ The codes you'll meet most:
 | Code | Means | Usual cause here |
 |---|---|---|
 | `NOT_FOUND` | the thing asked for doesn't exist | a bad ID |
-| `CANCELLED` | the client cancelled the call | the Cancel button (4.2) |
+| `CANCELLED` | the client cancelled the call | the ✕ in the status strip (4.1) |
 | `INVALID_ARGUMENT` | the request was bad | missing or invalid field |
 | `UNAVAILABLE` | couldn't reach the server | wrong `host:port`, server down, local service not started |
 | `DEADLINE_EXCEEDED` | no answer before the deadline | server slow or unreachable (with `withWaitForReady`) |
+| `RESOURCE_EXHAUSTED` | too big | a reply over the channel's size limit, or a request over a service's limit |
 | `PERMISSION_DENIED` | security check refused the call | see [Part 2.4](#24-security-who-may-connect) |
 | `INTERNAL` / `UNKNOWN` | the server crashed on this call | a bug in the service; check its logs |
 | `UNIMPLEMENTED` | the service has no such rpc | the service isn't registered, or proto versions differ |
@@ -333,30 +330,30 @@ Two APKs, four processes:
   APK 1: this plugin                                                APK 2: the local services app
 ┌─ ATAK process ────────────────────────────┐                     ┌─ com.example.localservices ──────┐
 │ LocalServicesPlugin (toolbar, pane)       │   Binder            │ LocalServiceHost: gRPC server    │
-│   channel = GrpcChannels.local(...) ──────┼────────────────────►│   └─ CalcService, propagation... │
+│   channel = GrpcChannels.local(...) ──────┼────────────────────►│   └─ PropagationService (Part 4) │
 │          or GrpcChannels.remote(...) ─────┼──► network server   │         │ child-service clients  │
-│                                           │                     │         │ (TakTerrain channel)   │
+│ coverage map on the map ◄── PNG ──────────┼─────────────────────┤         │ (TakTerrain channel)   │
 │ TakElevationProvider (createHeightmap) ─┐ │                     └─────────┼────────────────────────┘
 │ plugin's own Elevation calls ─────────┼─┐ │                               │ Elevation (spec), Binder
 └───────────────────────────────────────┼─┼─┘                               │
    terrain link · AIDL (2.6) ───────────┘ │ ┌─ ":terrain" process (APK 1) ──▼───────────────────────┐
                                           └►│ TerrainService: the TAK terrain service (the spec)    │
-                                            │   + block cache, hosted by TerrainServiceHost         │
+                                            │   + tile cache, hosted by TerrainServiceHost          │
                                             │   ProviderLink ◄── ATAK's heights (AIDL)            │
                                             └───────────────────────────────────────────────────────┘
-  ":equipment" process (APK 1): EquipmentManagerService, AIDL from the plugin (4.5)
+  ":equipment" process (APK 1): EquipmentManagerService, AIDL from the plugin (4.2)
 ```
 
 - **The plugin** (`app/`) runs inside ATAK. It only has the services' *contract* (the generated
-  stubs and messages, `com.example:calc-proto`), not their code.
+  stubs and messages, `com.example:services-proto`), not their code.
 - **The local services app** (`services-app/`) is an ordinary Android app with no screen. It runs
-  the service code (`com.example:calc-services`) and serves it over grpc-binder. It's built,
+  the service code (`com.example:services-impl`) and serves it over grpc-binder. It's built,
   signed and installed separately from the plugin, and isn't part of the plugin's TAK submission.
 - **The TAK terrain service** (`terrain/TerrainService`, hosted by `TerrainServiceHost` in the plugin's `:terrain` process) is the
   Elevation microservice on the phone, backed by ATAK's elevation data (2.6). The services that
   call an elevation service remotely get a client for this one instead.
 - **The equipment manager** stays in the plugin's APK, in its own `:equipment` process, on a
-  small AIDL interface (4.5): it's tied to this plugin, not to the shared services.
+  small AIDL interface (4.2): it's tied to this plugin, not to the shared services.
 
 **The key idea:** the plugin always uses the generated stub. Choosing local or remote only
 means choosing which channel to give the stub:
@@ -365,7 +362,7 @@ means choosing which channel to give the stub:
 ManagedChannel channel = local
         ? GrpcChannels.local(MapView.getMapView().getContext())   // the services app on this phone
         : GrpcChannels.remote("10.0.0.5:9090");                   // a server
-CalcGrpc.CalcStub calc = CalcGrpc.newStub(channel);               // same either way
+PropagationGrpc.PropagationStub propagation = PropagationGrpc.newStub(channel);   // same either way
 ```
 
 ## 2.2 Why the services are their own app
@@ -420,7 +417,7 @@ on both ends**. Here the ends are always different apps, so both sides are told 
 
 - **The services** (`LocalServiceHost`) allow ATAK (`com.atakmap.app.civ`, `.mil`), per service:
   ```java
-  .servicePolicy(CalcGrpc.SERVICE_NAME, atak)   // one line per service
+  .servicePolicy(PropagationGrpc.SERVICE_NAME, atak)   // one line per service
   ```
   The caller Android reports is **ATAK, not the plugin**: the plugin runs in ATAK's process. So
   this tells ATAK from other apps, but not this plugin from other ATAK plugins. If that matters,
@@ -439,8 +436,9 @@ A refused connection fails with `PERMISSION_DENIED`.
   its elevation lookups on its own thread.
 - **In the services app:** the service's methods run on gRPC's worker threads, and several calls
   can run at once. Service code must be thread-safe, just as it already had to be on the server.
-  `CalcService` keeps no shared state, so it's safe as it is; a service that stores things
-  between calls needs thread-safe collections (`ConcurrentHashMap`) or locking.
+  `PropagationService` keeps nothing between calls (each coverage request has its own state and
+  its own worker threads), so it's safe as it is; a service that stores things between calls
+  needs thread-safe collections (`ConcurrentHashMap`) or locking.
 
 ## 2.6 Terrain: the TAK terrain service
 
@@ -458,7 +456,7 @@ app hands them clients on different channels:
 ```java
 // services-app LocalServiceHost.onCreate()
 terrain = TakTerrain.channel(this);                              // Binder → the plugin's :terrain
-new PropagationService(ElevationGrpc.newBlockingStub(terrain), ...)  // the constructor the server uses
+new PropagationService(ElevationGrpc.newBlockingStub(terrain))   // the constructor a server uses
 ```
 
 | child service | on a server | on the phone |
@@ -524,7 +522,7 @@ ATAK process (TakElevationProvider)                 :terrain (TerrainServiceHost
 
 ### The height grid and the cache
 
-TerrainService never asks ATAK for single points. It caches **blocks** of one worldwide grid
+TerrainService never asks ATAK for single points. It caches **tiles** of one worldwide grid
 and builds every profile from them:
 
 - **The grid:** a post every 1" of arc (~31 m north-south), with edges on whole arcseconds.
@@ -532,34 +530,34 @@ and builds every profile from them:
   the stored DTED height (converted to HAE). With coarser data (DTED1) the grid holds ATAK's
   interpolation of it; with finer data (lidar) ATAK's value at each post. The grid never has
   more detail than the data under it.
-- **A block** is 512 x 512 posts (~15.8 km square, 1 MB of floats). Neighbouring blocks share
-  their edge posts, so every point comes from one block.
-- **Filling a block:** one request over the terrain link; ATAK answers with one
+- **A tile** is 512 x 512 posts (~15.8 km square, 1 MB of floats). Neighbouring tiles share
+  their edge posts, so every point comes from one tile.
+- **Filling a tile:** one request over the terrain link; ATAK answers with one
   `ElevationManager.createHeightmap` call on all its elevation sources combined (finest data
   first, as `getElevation` would use). It lays out the posts and samples in native code: about
   10x faster than `getElevation` over a list of points, with identical heights (measured with
   the ElevationTest plugin: a 20 x 20 km area in ~0.17 s vs ~1.7 s on the emulator). ATAK's
   streamed online terrain sources are left out: they fail under `createHeightmap`.
 - **A profile** (`GetProfile`, line of sight, bulk): place the sample points along the great
-  circle, then for each point read the four surrounding posts from its block and interpolate
+  circle, then for each point read the four surrounding posts from its tile and interpolate
   (bilinear), the same way ATAK samples DTED. A void post is skipped; four voids give NaN.
 - **Geoid** heights come the same way, on a 15' grid (EGM96's own), giving
   `msl_m = hae_m - geoid_m`.
-- **The cache** holds 64 MB of blocks (`TerrainService.DEFAULT_CACHE_BYTES`, ~60 blocks),
+- **The cache** holds 64 MB of tiles (`TerrainService.DEFAULT_CACHE_BYTES`, ~60 tiles),
   least recently used first out. It lives as long as `:terrain`, i.e. while the plugin runs.
   `GetStats` shows what's in it and how it's doing (hits, misses, evictions, fetch times).
-- **Many worker threads at once:** each request looks up each block it needs once, then reads
+- **Many worker threads at once:** each request looks up each tile it needs once, then reads
   plain arrays, so any number of threads can sample at the same time. Requests that need the
-  same missing block share one fill (`TerrainServiceTest.manyWorkersAtOnceShareFills`: 32
-  threads, each block fetched once). The gRPC server keeps its default executor, which grows
+  same missing tile share one fill (`TerrainServiceTest.manyWorkersAtOnceShareFills`: 32
+  threads, each tile fetched once). The gRPC server keeps its default executor, which grows
   with demand: a small fixed pool could deadlock, since a request waiting on a fill needs a free
-  thread for the fill's reply to arrive on. One call may need at most 512 blocks
+  thread for the fill's reply to arrive on. One call may need at most 512 tiles
   (`RESOURCE_EXHAUSTED` beyond that).
-- **Speed** (emulator): from cached blocks, a 670-point profile costs ~0.3-0.6 ms to build; the
+- **Speed** (emulator): from cached tiles, a 670-point profile costs ~0.3-0.6 ms to build; the
   gRPC call itself costs ~1-1.3 ms and the server tops out around 900 calls/s however many
   threads call it. So for big jobs, `BulkProfile` / `BulkLineOfSight` beat many single calls.
-- **Known gaps:** blocks already cached don't see elevation data loaded into ATAK later
-  (restart the plugin to refresh); widely scattered requests load a block per area touched, so a
+- **Known gaps:** tiles already cached don't see elevation data loaded into ATAK later
+  (restart the plugin to refresh); widely scattered requests load a tile per area touched, so a
   "small requests straight from ATAK" path may be worth adding if a device shows churn.
 
 ### Line of sight
@@ -573,8 +571,8 @@ data don't block; they're counted in `no_data_count`. Mid-path the bulge is abou
 20 km and 31 m over 40 km (k = 1; three quarters of that with k = 4/3), so it matters at the
 ranges this is for.
 
-`TerrainServiceTest` (fake ATAK) and `TerrainLinkTest` (the real link, over in-process gRPC)
-cover all of this on the PC, as the plugin's unit tests (`./gradlew testCivDebugUnitTest`). The
+`TerrainServiceTest` (fake ATAK) and `ProviderLinkTest` (providers coming and going, over
+in-process gRPC) cover all of this on the PC, as the plugin's unit tests (`./gradlew testCivDebugUnitTest`). The
 classes in `terrain/` other than `TakElevationProvider` and `TerrainServiceHost` are plain Java.
 
 ## 2.7 Versions: two APKs, one contract
@@ -631,12 +629,12 @@ An icon doesn't change the pane. It opens something next to it, like ATAK's own 
 | Icon | Opens |
 |---|---|
 | Zones | the zone toolbar on the map (`ZoneToolbar.toggle()`) |
-| Coverage | the coverage dialog for the **ticked** nodes (`registry.selectedNodes()`) |
-| Examples | a list of the three calculation examples (Part 4) |
+| Coverage | the coverage dialog for the **ticked** nodes as transmitters (`registry.selectedNodes()`, Part 4) |
+| Examples | coverage with the transmitter at the map centre, and line of sight self → map centre |
 | Settings | the plugin's Tool Preferences (`SettingsActivity.start(KEY, null)`) |
 
 What applies to one node sits on that node's row: the tick box (selection), and the gear for its
-equipment (4.5). Calls report in the **status strip** under the icons: progress while they run,
+equipment (4.2). Calls report in the **status strip** under the icons: progress while they run,
 then the result or error. Its ✕ cancels a running call, or hides the strip when nothing is
 running. To add an action, add one `ImageButton` (style `actionIcon`) to `main_layout.xml` and
 one line in `LocalServicesPlugin.bindViews()`.
@@ -692,157 +690,185 @@ Things to watch:
 
 # Part 3: Following one call end to end
 
-Here is what happens when you press **1. Range/bearing** with "Run services on device" ticked.
+Here is what happens when you press **Generate** in the coverage dialog with "Run services on
+device" ticked. One call from the plugin, and every process takes part.
 
-1. **The button** calls `rangeBearing()` in `LocalServicesPlugin`. It builds a
-   `RangeBearingRequest` from the self marker and the map centre.
-2. **`calc()`** returns a stub on `channel()`. The first time, `channel()` creates
+1. **The dialog** builds a `CoverageRequest` (transmitters, area, radio, scale) and hands it to
+   `coverage()` in `LocalServicesPlugin`.
+2. **`propagation()`** returns a stub on `channel()`. The first time, `channel()` creates
    `GrpcChannels.local(...)` and keeps it; later calls reuse it. If you change mode or address,
    it shuts the old channel down and makes a new one.
 3. **The call is made:**
    ```java
-   calc().withWaitForReady().withDeadlineAfter(5, TimeUnit.SECONDS)
-         .rangeBearing(request, observer);
+   propagation().withWaitForReady().withDeadlineAfter(10, TimeUnit.MINUTES)
+           .coverage(request, new LongCall<CoverageRequest, CoverageUpdate>("coverage") { ... });
    ```
    It returns immediately.
 4. **The channel connects** (first call only). Android starts the local services app, and
-   `LocalServiceHost.onCreate()` builds and starts the gRPC server with its services
-   registered. Its `onBind()` hands back the connection point, and both sides run their
-   `AllowPackages` checks. `withWaitForReady()` makes the call wait through all of this rather
-   than fail. (Separately, since the plugin started, `TakElevationProvider` has been attached to
-   the terrain service in `:terrain`: 2.6.)
-5. **The request crosses to the services app** over Binder. gRPC finds the `RangeBearing` rpc and runs
-   `CalcService.rangeBearing(request, reply)` on a worker thread.
-6. **The service does its work.** It checks the request, calculates range and bearing, then
-   calls `reply.onNext(result)` and `reply.onCompleted()`.
-7. **The reply crosses back** to ATAK, and `observer.onNext(result)` runs on the UI thread. The
-   pane shows `range/bearing -> 1234 m at 56.7°`.
+   `LocalServiceHost.onCreate()` builds the gRPC server with `PropagationService` registered,
+   giving it an Elevation client on `TakTerrain.channel()`. Its `onBind()` hands back the
+   connection point, and both sides run their `AllowPackages` checks. `withWaitForReady()` makes
+   the call wait through all of this rather than fail.
+5. **The request crosses to the services app** over Binder. gRPC runs
+   `PropagationService.coverage(request, reply)` on a worker thread. It checks the request, then
+   starts its own worker threads.
+6. **The workers ask for terrain.** Each sends `BulkProfile` calls (batches of radial profiles)
+   on the Elevation client: over Binder again, to the plugin's `:terrain` process. The TAK
+   terrain service builds the profiles from its tiles; a tile it doesn't have yet is filled by
+   ATAK's process over AIDL (`createHeightmap`, 2.6).
+7. **The workers run Longley-Rice** along each radial as its profile arrives. Meanwhile the
+   service's own thread sends a `Progress` message every 250 ms, and the plugin's progress bar
+   moves.
+8. **The image.** When every radial is done, the service paints the PNG and sends it as the
+   last message, with the scale and the timings, then `onCompleted()`.
+9. **Back in ATAK,** `onNext(result)` runs on the UI thread: `CoverageMap` writes the PNG into a
+   KMZ and has ATAK import it as an image overlay, and the scale appears bottom left. The status
+   strip shows what it took.
 
-In **remote** mode, steps 4–7 are the same, except the channel is a network connection to the
-real server.
+In **remote** mode, the plugin's side is the same, except the channel is a network connection to
+the real server, whose Propagation service uses the remote elevation service.
 
-# Part 4: The calculation examples (REST shapes → gRPC)
+# Part 4: The services: coverage maps and equipment
 
-The old REST API had three kinds of endpoint. `services/src/main/proto/calc.proto` has one
-example of each, `CalcService` implements them, and the pane has a button for each. All three
-run on the device or remotely, over the same channel.
+## 4.1 Propagation: coverage maps (Longley-Rice)
 
-| | Old REST | gRPC rpc | Pane button |
-|---|---|---|---|
-| 1 | `POST` with JSON → JSON answer | `RangeBearing`: **unary** (one request, one answer) | 1. Range/bearing |
-| 2 | `POST` → job id, poll `GET /job/{id}` → JSON result | `OptimiseRoute`: **server streaming**, progress then the result | 2. Optimise route |
-| 3 | `POST` → job id, poll, then `GET` the image bytes (MB) | `RenderHeatmap`: **server streaming**, progress then the image as `bytes` | 3. Render heatmap |
-
-## 4.1 Request, answer (was a plain POST)
-
-The simplest shape, and the one used in Part 1 and Part 3:
-
-```proto
-rpc RangeBearing (RangeBearingRequest) returns (RangeBearingResult);
-```
-
-The plugin builds the request from the self marker and the map centre, calls it with a 5 s
-deadline, and shows the answer in `onNext`. Bad input (latitude 91) comes back as
-`INVALID_ARGUMENT`, which is the 400 of gRPC.
-
-## 4.2 Long calculation, small result (was POST + polling)
-
-With REST, a long job needed three things: a job id, a status endpoint, and a timer on the
-client polling it. **With gRPC it's one call that stays open until the job is done:**
+`propagation.proto` has one rpc, `Coverage`: the signal received at every cell around one or
+more transmitters, as a coloured image for the map. `PropagationService` (in `services-impl`)
+implements it; the services app runs it on the phone, and the same class can run on a server.
 
 ```proto
-rpc OptimiseRoute (OptimiseRouteRequest) returns (stream OptimiseRouteUpdate);
+rpc Coverage (CoverageRequest) returns (stream CoverageUpdate);
 
-message OptimiseRouteUpdate {
-  oneof kind {                       // each message is EITHER progress OR the result
+message CoverageUpdate {
+  oneof kind {                 // each message is EITHER progress OR the result
     Progress progress = 1;
-    OptimiseRouteResult result = 2;
+    CoverageResult result = 2;
   }
 }
 ```
 
-- **`oneof`** means each message on the stream carries exactly one of the listed fields. The
-  client checks which with `update.hasProgress()` / `update.hasResult()` (or `getKindCase()`).
-  One message type can then carry everything the stream needs to send.
-- **On the server** (`CalcService.optimiseRoute`), the work runs in the rpc method itself. Every
-  so often it sends `onNext(progress)`, and at the end `onNext(result)` then `onCompleted()`.
-  The method runs on a gRPC worker thread, so blocking there for a while is fine.
-- **On the client** (`LocalServicesPlugin.optimiseRoute`), progress updates the progress bar;
-  the result fills the text. The deadline is 2 minutes, not 5 s: **size each deadline for the job**.
-- **What replaced the job id:** the call itself. If the job must survive the client
-  disconnecting (the phone loses signal for a minute, say), you'd want a job id back: a
-  `StartJob` rpc returning an id plus a `WatchJob(id)` stream to reattach. Only do that if you need it.
+**Where it's started from:** the **Coverage** icon (the ticked nodes are the transmitters), or
+**Examples → Coverage map, transmitter at map centre**. Both open the coverage dialog:
 
-### Cancelling
+| Field | Default | |
+|---|---|---|
+| Frequency (MHz) | 433 | 20–20,000 (ITM's range) |
+| Tx power (dBm) | 37 | 5 W |
+| Tx / Rx antenna (m above ground) | 10 / 2 | |
+| Range (m) | 10,000 | how far from each transmitter to model, max 100 km |
+| Cell size (m) | 30 | pixel size and profile spacing; 30 m = DTED2's posts |
+| Reliability (%) | 50 | the signal shown is reached this % of the time and locations; 90 is cautious |
+| Scale: weakest / strongest (dBm) | −100 / −50 | below the weakest is transparent; the colours run between the two |
+| Area | the transmitters' box widened by the range | or **Change area** for ATAK's Select Area tool |
 
-REST needed a `DELETE /job/{id}`. In gRPC, the **client cancels the call** and the server finds out:
+The values are remembered for the ATAK session, so trying another area is: pan, Examples, Generate.
+Ground (average), climate (continental temperate), polarisation (vertical), refractivity (301 N)
+and confidence (50 %) are in the request with those defaults, but not in the dialog.
 
-- **Client:** use a `ClientResponseObserver` instead of a `StreamObserver`. Its extra method
-  `beforeStart(call)` hands you the call, and `call.cancel("why", null)` cancels it. The
-  observer then gets `onError` with `CANCELLED`. See `LongCall` and the **Cancel** button.
-- **Server:** check `isCancelled()` in the loop and stop. A deadline passing or the client
-  disconnecting also counts as cancelled, so this one check covers all three:
-  ```java
-  ServerCallStreamObserver<OptimiseRouteUpdate> out = (ServerCallStreamObserver<OptimiseRouteUpdate>) reply;
-  ...
-  if (out.isCancelled()) return;   // nobody is listening any more: stop working
-  ```
-  This matters more on the phone: a calculation nobody is waiting for still drains the battery.
+### How a map is made
 
-## 4.3 Long calculation, large binary result (was POST + polling + image bytes)
-
-The same as 4.2. The result just carries the image file as `bytes`:
-
-```proto
-message HeatmapImage {
-  string mime_type = 1;   // "image/png"
-  int32 width = 2;
-  int32 height = 3;
-  bytes data = 4;         // the image file
-}
-
-message RenderHeatmapUpdate {
-  oneof kind { Progress progress = 1; HeatmapImage result = 2; }
-}
+```
+ transmitter ──► radials: one profile every ~0.17° out to the range, a point every cell
+                   │  BulkProfile, ~64 radials per call, 2–8 worker threads at once
+                   ▼
+                 TAK terrain service (:terrain, 2.6): profiles from its tiles of ATAK's DTED
+                   │
+                   ▼
+                 Longley-Rice along each radial: the loss to EVERY point on it, using the
+                 radial up to that point as the path profile
+                   │
+                   ▼
+                 image: each cell takes the nearest point on the nearest radial
+                 dBm = Tx power + gains − loss; strongest transmitter wins; coloured
 ```
 
-- `bytes` is protobuf's type for raw binary. In Java it's a `ByteString`:
-  `ByteString.copyFrom(png)` on the server, `result.getData().toByteArray()` on the client.
-- **The one thing to remember: the 4 MB limit.** By default gRPC refuses to *receive* a message
-  over 4 MB (`RESOURCE_EXHAUSTED: ... larger than max`). The limit is on the receiving end, so
-  it's the **plugin's channels** that raise it: `GrpcChannels` sets
-  `.maxInboundMessageSize(MAX_MESSAGE_BYTES)` (32 MB) on both the local and remote channel.
-  Nothing changes on the server. If the real images can be bigger, raise `MAX_MESSAGE_BYTES`.
-- **The server's PNG writer** (`Png.java`) uses only `java.util.zip`. On a server you'd use
-  `ImageIO`, but `java.awt` and `javax.imageio` **don't exist on Android**. Watch for that in
-  service code that should run on the device.
-- **If results get much bigger** (tens of MB), send the file in pieces instead: a
-  `bytes chunk` field in the `oneof`, sent several times, which the client appends together.
-  That keeps memory down and allows cancelling part-way. For a few MB, one message is simpler
-  and fine.
-- **The coverage dialog uses the same call.** Its Generate sends `RenderHeatmap` over the
-  dialog's area, with the ticked nodes as `sites` and the dialog's `frequency_mhz` and `range_m`
-  (the stand-in ignores those three; the real service models them).
-- **Transparency carries over.** Each new map replaces the last, and starts at the
-  transparency the user set on the old one with ATAK's radial slider. ATAK keeps that value in
-  its GRG raster layer (`GRGMapComponent.getLayer()`), keyed by dataset name, which for a KMZ is
-  the file name, and reads it only when drawing. So `CoverageMap.show()` reads the old map's
-  value before deleting it, and sets it under the new file's name before the import starts. The
-  first frame drawn already has it. The value isn't kept across restarts (coverage is cleared
-  on start anyway).
+1. **Radials** (the method SPLAT! uses). Around each transmitter, enough radials that
+   neighbouring ones are one cell apart at the range: 2π × range / cell (2,095 for 10 km at
+   30 m), each with a point every cell (335 for 10 km). One profile per radial instead of one per
+   cell cuts the terrain requests ~300×, and every point on a radial is still modelled over its
+   own terrain.
+2. **Terrain** comes from the Elevation service with `BulkProfile`, batched so each reply is a
+   few MB, by several worker threads at once (2 to 8, by CPU count). The gRPC `Context` is
+   carried onto the workers, so cancelling the coverage call cancels their terrain calls too.
+   Points without elevation data take the last height before them (sea level at the start) and
+   are counted in `no_data_points`.
+3. **Longley-Rice** (`Itm.java`): NTIA's Irregular Terrain Model 1.2.2, point-to-point mode,
+   ported line for line (same names as the reference C, so it can be checked against it). For
+   each path it finds both radio horizons, measures the terrain's roughness (Δh), works out
+   effective antenna heights, then blends line-of-sight, diffraction and troposcatter loss for
+   the distance, and applies the reliability and confidence statistics. Terrain heights go in as
+   MSL; ITM adds the earth's curvature itself. Within two cells of the transmitter, where a
+   profile is too short to analyse, free-space loss is used.
+4. **The image**: one pixel per cell (fewer if that would be over 2,048 pixels a side), in
+   lat/lon over the area. For each pixel: distance and bearing to each transmitter, the loss at
+   the nearest point of the nearest radial, then `Tx power + Tx gain + Rx gain − loss`. With
+   several transmitters each pixel shows the strongest. Colours run dark purple (weakest) →
+   magenta → orange → yellow (strongest), the "plasma" scale (`Colours.java`, and
+   `CoverageLegend` draws the same stops); pixels below the weakest level, or out of range, are
+   transparent.
 
-## 4.4 What to copy for the real endpoints
+**What comes back** (`CoverageResult`) besides the PNG and its bounds: the scale used (for the
+legend), the % of in-range cells covered, and what it took: profiles and points fetched, ITM
+calls, time waiting on terrain, time in ITM (both summed over workers), wall-clock time and the
+number of workers. The status strip shows them, e.g.:
 
-| The REST endpoint... | Copy |
-|---|---|
-| answers straight away | `RangeBearing` (proto) + `rangeBearing()` (plugin) |
-| was polled, result is data | `OptimiseRoute`: `oneof { Progress, Result }` stream, `isCancelled()` checks, `LongCall` + Cancel |
-| was polled, result is a file/image | `RenderHeatmap`: as above with a `bytes` field, plus `maxInboundMessageSize` on the channels |
+```
+coverage -> 43% covered, 733x733 px, 8.0 s
+2,095 profiles (701,825 pts), terrain 9.5 s, 697,635 ITM 33.0 s (6 workers)
+```
 
-`simulate_ms` in the requests is **demo only**. It slows the examples down so the progress bar
-has something to show. Leave it out of real protos.
+That run (emulator, Mt Lofty near Adelaide, real SRTM 1" as DTED2, 10 km at 30 m) shows where
+the time goes: **ITM itself, ~47 µs a call**, about three quarters of it; terrain the rest.
+Bigger areas grow with the number of cells: 20 km at 30 m is 4× the cells, so ~4× the time. A
+larger cell size is the quick lever (60 m: a quarter of the work). The service refuses jobs over
+8 million ITM calls (`MAX_ITM_CALLS`, INVALID_ARGUMENT), which bounds both time and memory
+(4 bytes a call).
 
-## 4.5 Equipment: a node's radios, live, from the equipment manager (AIDL)
+**Checking it's believable:** with line of sight, ITM's loss is close to free space. At 10 km and
+433 MHz that's 105 dB, so 37 dBm in gives about −68 dBm, the orange at the edge of the clear
+western side of the Mt Lofty map. Behind ridges it drops by tens of dB, as diffraction should.
+
+**What it doesn't model:** clutter (buildings, trees: ITM is terrain only; SRTM is a surface
+model, so some is baked into the heights), antenna patterns (omni assumed), and anything inside
+~1 km of the transmitter is outside ITM's validated range (it still answers; ITM flags it).
+
+### Streaming, cancelling, big results
+
+The rpc shows the three things a long job needs over gRPC:
+
+- **Progress, then the result, on one call.** No job id and no polling: the service sends a
+  `Progress` every 250 ms while the workers run, then the `CoverageResult`, then
+  `onCompleted()`. The client tells them apart with `update.hasProgress()` /
+  `update.hasResult()`. Only the rpc's own thread calls `onNext` (a `StreamObserver` must never be
+  called from two threads at once); the workers just update counters.
+- **Cancelling.** The ✕ in the status strip cancels the call: the plugin's `LongCall` is a
+  `ClientResponseObserver`, whose `beforeStart(call)` hands over the call for
+  `call.cancel(...)`. On the service, `isCancelled()` becomes true (as it does when the deadline
+  passes or the client disconnects); the service stops its workers, and the cancelled `Context`
+  stops their terrain calls. On a phone, work nobody is waiting for is battery wasted.
+- **The 4 MB limit.** gRPC refuses to *receive* a message over 4 MB by default. The PNG travels
+  as `bytes` in one message, so the plugin's channels raise their limit
+  (`GrpcChannels.MAX_MESSAGE_BYTES`, 32 MB). Nothing changes on the server. Much bigger results
+  would go in pieces (a `bytes chunk` in the `oneof`, sent several times).
+- **Deadlines sized for the job:** 10 minutes for a coverage map, seconds for line of sight.
+- **No `java.awt` on Android:** `Png.java` writes the PNG with only `java.util.zip`, so the same
+  code runs on a server and the phone.
+
+### The map overlay
+
+`CoverageMap` writes the PNG into a KMZ (a KML `GroundOverlay` over the result's bounds) and has
+ATAK's GRG importer import it, so ATAK draws it, lists it in Overlay Manager, and gives it its
+own radial (delete, show/hide, transparency). Each new map replaces the last. The scale
+(`CoverageLegend`) sits bottom left with the result's weakest/strongest labels.
+
+- **Transparency carries over.** A new map starts at the transparency the user set on the old one
+  with ATAK's radial slider. ATAK keeps that value in its GRG raster layer
+  (`GRGMapComponent.getLayer()`), keyed by dataset name, which for a KMZ is the file name, and
+  reads it only when drawing. So `CoverageMap.show()` reads the old map's value before deleting
+  it, and sets it under the new file's name before the import starts. The value isn't kept
+  across restarts (coverage is cleared on start anyway).
+
+## 4.2 Equipment: a node's radios, live, from the equipment manager (AIDL)
 
 Every node has equipment fitted, and each radio can be watched and set. That's the job of the
 **equipment manager**: radio code that lives in this plugin's APK but runs in its own Android
@@ -892,7 +918,7 @@ is delivered after `close()`.
 
 - One row per radio, one cell per setting, all on one screen. Each cell shows the radio's
   **live** value in ATAK's own button style.
-- Tap a cell to change it: a LIST opens buttons, a RANGE a slider (both `Picker`, 4.6), a BOOL
+- Tap a cell to change it: a LIST opens buttons, a RANGE a slider (both `Picker`, 4.3), a BOOL
   toggles. The change shows as `live → wanted`, highlighted, **until the radio reports the new
   value**, so the user sees a change land, not just that Apply was pressed.
 - Apply ("Apply 2") sends one `RadioConfig` per changed radio with only what changed. If the
@@ -909,13 +935,13 @@ changes. Nothing in the plugin UI changes. The stand-in has a VHF radio (lists) 
 radio (a power range) that starts disconnected and connects after 20 s; radios report every
 5 s and take 1.5 s to show an applied change.
 
-## 4.6 `Picker`: buttons for a list, a slider for a range
+## 4.3 `Picker`: buttons for a list, a slider for a range
 
-`ui/Picker` picks one value. It's used by the equipment dialog and by the settings screen:
+`ui/Picker` picks one value. The equipment dialog uses it:
 
 ```java
 Picker<Double> power = Picker.slider(ctx, 0, 33, 1, current, v -> v + " dBm", v -> changed());
-Picker<String> move  = Picker.buttons(ctx, choices, "swap", v -> v, v -> save(v));
+Picker<String> mode  = Picker.buttons(ctx, choices, "FM", v -> v, v -> save(v));
 layout.addView(power.view());
 double chosen = power.value();   // always one offered: the start value is matched to one
 ```
@@ -928,33 +954,20 @@ double chosen = power.value();   // always one offered: the start value is match
 - `onChange` gets each new value the user picks. The value lives in the `Picker`, not the
   view, so the view can be taken out of a layout and put back.
 
-The caller decides which to use from what the service sent: one `if` on whether a range came.
+The caller decides which to use from what the equipment manager sent: one `if` on whether a range came.
 
 **It looks like ATAK** because it uses ATAK's own resources, as the SDK samples do
 (`com.atakmap.app.R`). Buttons are ATAK's `darkButton` style, the one behind ATAK's own toggle
 buttons, and the chosen one is drawn through `btn_gray`'s selected state. The slider is the
 plain `SeekBar` ATAK's screens use, with ATAK's `tickmark` drawable when it has 20 steps or
-fewer. Booleans on the settings screen are ATAK's `PanSwitchPreference`. ATAK's resource ids
+fewer. ATAK's resource ids
 only mean something in ATAK's context (in the plugin's context they'd point at the plugin's own
 resources), so `Picker` always builds its views in ATAK's context. ATAK's `DiscreteSeekBar`
 isn't used: ATAK itself doesn't use it, and it labels every tick, which doesn't work for a
 0–100,000 range.
 
-**The settings screen uses the same rule.** Each optimisation parameter from `ListAlgorithms`
-(`calc.proto`'s `Parameter`) has a `kind`, the same three as a radio's `RadioSetting`:
-
-| `kind` | Shown as |
-|---|---|
-| `LIST` (`choices`) | buttons |
-| `RANGE` (`range`: min, max, step) | a slider |
-| `BOOL` | a switch (ATAK's `PanSwitchPreference`) |
-
-The slider and buttons are `PickerPreference`, a preference row holding a `Picker`. It stores
-the value as text, like the others ("20000", "swap"), so `applyTo()` sends it unchanged.
-Android reuses preference rows as the screen scrolls, so the row builds its picker again
-from the stored value each time it's shown, and stores every change at once.
-
-**About "deprecated":** Android deprecated `android.preference` in favour of AndroidX, but
+**The settings screen** (where the services run) is ATAK's Tool Preferences. **About
+"deprecated":** Android deprecated `android.preference` in favour of AndroidX, but
 ATAK's Settings screen is built on it, and ATAK 5.7 has no other way for a plugin to add
 settings (the SDK's own samples use `PluginPreferenceFragment` too). So the plugin keeps to it,
 and avoids the deprecated calls it doesn't need: values are read and written through ATAK's
@@ -972,20 +985,21 @@ LocalServicesTemplate/
 ├── services/                     THE SERVICES: their own build (the services team's repo)
 │   ├── settings.gradle           two libraries, versioned together
 │   ├── build.gradle              shared: version, Java 17, publishing
-│   ├── calc-proto/               THE CONTRACT -> com.example:calc-proto (the plugin uses this)
+│   ├── services-proto/           THE CONTRACT -> com.example:services-proto (the plugin uses this)
 │   │   ├── build.gradle          protobuf plugin config (lite), gRPC dependencies
 │   │   ├── src/main/proto/       the raw .proto files     ← the real services' .proto files go here
-│   │   │   ├── calc.proto        the example contract
+│   │   │   ├── propagation.proto coverage maps (4.1)
 │   │   │   └── elevation.proto   profiles, line of sight, heights, geoid (2.6)
 │   │   └── src/main/proto-include/   import-only .proto files (1.4)
-│   └── calc-services/            THE CODE -> com.example:calc-services (the services app runs this)
-│       ├── src/main/java/        the core service code    ← the real service classes go here
-│       │   └── .../calc/CalcService.java, Png.java          the example implementation
-│       └── src/test/java/        PC tests
-│           └── .../calc/CalcServiceTest.java                progress, cancel, 4 MB+ image
+│   └── services-impl/            THE CODE -> com.example:services-impl (the services app runs this)
+│       └── src/main/java/        the core service code    ← the real service classes go here
+│           └── .../propagation/
+│               ├── PropagationService.java   Coverage: radials, workers, the image (4.1)
+│               ├── Itm.java                  Longley-Rice ITM 1.2.2, point-to-point
+│               └── Colours.java, Png.java    the colour scale; a PNG writer without java.awt
 ├── services-app/                 THE LOCAL SERVICES APP: its own build and APK (2.2)
 │   ├── settings.gradle           includeBuild('../services'): the services from source
-│   ├── build.gradle              com.example.localservices, calc-services + grpc-binder
+│   ├── build.gradle              com.example.localservices, services-impl + grpc-binder
 │   └── src/main/
 │       ├── AndroidManifest.xml   LocalServiceHost (exported), VisibleToAtak (2.3), <queries> for ATAK + plugin
 │       └── java/com/example/localservices/
@@ -994,7 +1008,7 @@ LocalServicesTemplate/
 │           ├── AllowPackages.java       only ATAK may connect (2.4)
 │           └── VisibleToAtak.java       makes this app visible to ATAK (2.3)
 └── app/                          THE PLUGIN
-    ├── build.gradle              com.example:calc-proto, grpc-binder + grpc-okhttp, minSdk 27
+    ├── build.gradle              com.example:services-proto, grpc-binder + grpc-okhttp, minSdk 27
     ├── proguard-gradle.txt       keep rules for gRPC and protobuf (release builds)
     └── src/main/
         ├── AndroidManifest.xml   the terrain service (":terrain") and equipment manager (":equipment")
@@ -1005,15 +1019,14 @@ LocalServicesTemplate/
             ├── terrain/                     the TAK terrain service (2.6)
             │   ├── TerrainService.java       the spec: profiles, LOS, geoid... (:terrain)
             │   ├── TerrainServiceHost.java   the Android service: the gRPC server (:terrain)
-            │   ├── TileCache.java, Geo.java  block cache, sampling; geodesy  (:terrain)
+            │   ├── TileCache.java, Geo.java  tile cache, sampling; geodesy   (:terrain)
             │   ├── ProviderLink.java, Grid.java  ATAK's provider, tile requests (:terrain)
             │   └── TakElevationProvider.java sends ATAK's heights            (ATAK process)
             │                                tests: app/src/test/.../terrain/
-            ├── coverage/                    coverage dialog, the map overlay and its scale
-            ├── equipment/                   the equipment manager (":equipment") and its dialog (4.5)
+            ├── coverage/                    coverage dialog, the map overlay and its scale (4.1)
+            ├── equipment/                   the equipment manager (":equipment") and its dialog (4.2)
             │                                AIDL in src/main/aidl/.../equipment/
-            ├── ui/Picker.java               list -> buttons, range -> slider (4.6)
-            ├── PickerPreference.java        a settings row holding a Picker (4.6)
+            ├── ui/Picker.java               list -> buttons, range -> slider (4.3)
             └── localsvc/
                 └── AllowPackages.java       who may connect (GrpcChannels, equipment manager)
 ```
@@ -1022,19 +1035,19 @@ The generated gRPC code isn't in the tree, and it isn't generated by the plugin'
 
 **How the services reach the plugin and the services app.** `services/` stands in for the
 services team's repo. Its build generates the lite code from the `.proto` files and publishes two
-versioned libraries: `com.example:calc-proto` (the generated code: the contract) and
-`com.example:calc-services` (the service classes, which depend on calc-proto). The plugin only
+versioned libraries: `com.example:services-proto` (the generated code: the contract) and
+`com.example:services-impl` (the service classes, which depend on services-proto). The plugin only
 needs the contract:
 
 ```groovy
-implementation 'com.example:calc-proto:2.3.0'    // app/build.gradle
+implementation 'com.example:services-proto:3.0.0'    // app/build.gradle
 ```
 
 ```
-services build:  .proto ──protoc──► calc-proto-2.0.0.jar ─────────┐
-                 CalcService, ... ──javac──► calc-services-2.0.0.jar ─┴─publish──► Maven repo
-plugin build:                      Maven repo ──► app (calc-proto only: no protoc, no service code)
-services app:    ../services from source (includeBuild) ──► services-app (calc-services)
+services build:  .proto ──protoc──► services-proto-3.0.0.jar ────────────┐
+                 PropagationService, ... ──javac──► services-impl-3.0.0.jar ─┴─publish──► Maven repo
+plugin build:                      Maven repo ──► app (services-proto only: no protoc, no service code)
+services app:    ../services from source (includeBuild) ──► services-app (services-impl)
 ```
 
 - **Where it's published:** `publishToMavenLocal` puts it in `~/.m2`, which the plugin's build
@@ -1054,13 +1067,13 @@ services app:    ../services from source (includeBuild) ──► services-app (
   the published library, so edits show up without publishing. Comment it out again before a
   release build, so the plugin is built against a published version.
 - **Sources:** a sources jar is published too, including the generated code, so the IDE can show
-  `CalcGrpc` and the messages from inside the plugin.
+  `PropagationGrpc`, `ElevationGrpc` and the messages from inside the plugin.
 
-- **`services/calc-proto/build.gradle`** holds the part that makes `.proto` files "just work":
+- **`services/services-proto/build.gradle`** holds the part that makes `.proto` files "just work":
   ```groovy
   protobuf {
       protoc { artifact = "com.google.protobuf:protoc:3.25.9" }          // the protobuf compiler
-      plugins { grpc { artifact = "io.grpc:protoc-gen-grpc-java:1.84.0" } } // adds CalcGrpc
+      plugins { grpc { artifact = "io.grpc:protoc-gen-grpc-java:1.84.0" } } // adds XxxGrpc
       generateProtoTasks {
           all().configureEach { task ->
               task.builtins { java { option 'lite' } }                    // Android-sized messages
@@ -1072,16 +1085,16 @@ services app:    ../services from source (includeBuild) ──► services-app (
   Its dependencies are `api`, so they reach the plugin through the published library. Versions: gRPC
   1.84.0, and `protoc` 3.25.9, which matches the protobuf-javalite that gRPC 1.84 uses. It
   compiles at Java 17: the plugin, which TAK's signing pipeline builds, uses this library.
-  `calc-services` doesn't go into the plugin, so it isn't tied to that pipeline (Part 6).
-- **`CalcService.java`:** see 1.5 and Part 4. It's a stand-in for your real service classes.
+  `services-impl` doesn't go into the plugin, so it isn't tied to that pipeline (Part 6).
+- **`PropagationService.java`, `Itm.java`:** see 4.1.
 - **`terrain/`** (`TerrainServiceHost`, `TerrainService`, `TileCache`, `ProviderLink`,
   `TakElevationProvider`) and its tests: see 2.6.
 - **`services-app/.../TakTerrain.java`:** the Binder channel to the TAK terrain service, for
   the services' Elevation clients (2.6).
-- **`CalcServiceTest.java`** starts a **real** gRPC server and client *in memory* (gRPC's
-  "in-process" transport) on your PC. It calls the service exactly as the plugin would, including
-  the streams and cancelling. It's the fastest way to check service code.
-- **`app/build.gradle`** depends on `com.example:calc-proto` and adds the two transports:
+- **The terrain tests** (`app/src/test/.../terrain/`) start a **real** gRPC server and client
+  *in memory* (gRPC's "in-process" transport) on your PC, and call the service exactly as the
+  services app would. It's the fastest way to check service code; copy them for a new service.
+- **`app/build.gradle`** depends on `com.example:services-proto` and adds the two transports:
   - `grpc-binder`: talks to the on-device services;
   - `grpc-okhttp`: talks to remote services over the network.
 
@@ -1099,10 +1112,10 @@ services app:    ../services from source (includeBuild) ──► services-app (
   `remote` uses `usePlaintext()` (no encryption); add TLS before using it beyond a lab network.
 - **`LocalServicesPlugin.java`** is the stock template plugin plus the demo pane:
   - `bindViews()` wires the action icons and the status strip (2.8.1);
-  - `channel()` picks the local or remote channel; `calc()` and `equipment()` return stubs on it;
-  - `rangeBearing()` is a normal call; `optimiseRoute()` and `renderHeatmap()` are the
-    streaming calls (Part 4), with `LongCall` and `cancelRunning()` for progress and cancelling;
-    `lineOfSight()` uses the terrain link (2.6);
+  - `channel()` picks the local or remote channel; `propagation()` returns a stub on it;
+  - `coverage()` is the streaming coverage call (4.1), with `LongCall` and `cancelRunning()`
+    for progress and cancelling, and `showCoverage()` puts the result on the map;
+    `lineOfSight()` calls the TAK terrain service directly (2.6);
   - `onStart()` opens the terrain channel and starts `TakElevationProvider`;
   - `onStop()` stops the terrain link and shuts the channel down.
 - **`proguard-gradle.txt`:** release builds of ATAK plugins rename classes. gRPC looks some of
@@ -1111,9 +1124,9 @@ services app:    ../services from source (includeBuild) ──► services-app (
 
 # Part 6: Plugging in the real services
 
-1. **Copy the `.proto` files** into `services/calc-proto/src/main/proto/`. If they `import` each other,
-   keep their folder structure, so that `import "common/types.proto";` finds
-   `calc-proto/src/main/proto/common/types.proto`.
+1. **Copy the `.proto` files** into `services/services-proto/src/main/proto/`. If they `import`
+   each other, keep their folder structure, so that `import "common/types.proto";` finds
+   `services-proto/src/main/proto/common/types.proto`.
 2. **Build** (`./gradlew -p services compileJava`). Fix any errors in the `.proto` files
    themselves first. If you get `Import "google/protobuf/descriptor.proto" was not found`, move
    the file that defines the custom options into `src/main/proto-include/` (see 1.4).
@@ -1123,7 +1136,7 @@ services app:    ../services from source (includeBuild) ──► services-app (
    If the services team builds and publishes this library from their own repo, these first
    steps happen on their side: you only set the version in `app/build.gradle`.
 3. **For on-device mode, copy the core service classes** (the ones that
-   `extend XxxGrpc.XxxImplBase`, and what they use) into `services/calc-services/src/main/java/`
+   `extend XxxGrpc.XxxImplBase`, and what they use) into `services/services-impl/src/main/java/`
    as source. Then:
    - **Remove Spring:** `@GrpcService`, `@Service`, `@Autowired`, `@Value`, and anything that
      imports `org.springframework`.
@@ -1136,10 +1149,10 @@ services app:    ../services from source (includeBuild) ──► services-app (
      to the plugin's Java 17 by TAK's pipeline. Raising `sourceCompatibility` in
      `services/build.gradle` is up to you, but the *phone* decides which Java library APIs exist:
      avoid ones the oldest supported Android lacks (`java.awt`, `javax.imageio`, and on Android 7
-     `String.isBlank()`, `List.of()`, `List.getFirst()`). calc-proto must stay at Java 17 (the
+     `String.isBlank()`, `List.of()`, `List.getFirst()`). services-proto must stay at Java 17 (the
      plugin uses it).
    - **Need ground elevation?** Take an Elevation client in the constructor, as on the server;
-     in `LocalServiceHost`, pass one on `TakTerrain.channel(this)` (2.6).
+     in `LocalServiceHost`, pass one on `TakTerrain.channel(this)` (2.6), as `PropagationService` does.
 4. **Register each service** in `services-app/.../LocalServiceHost.onCreate()`:
    ```java
    .servicePolicy(TracksGrpc.SERVICE_NAME, atak)
@@ -1147,10 +1160,10 @@ services app:    ../services from source (includeBuild) ──► services-app (
    ```
 5. **Call it from the plugin:** `TracksGrpc.newStub(channel)`. Reuse the same channel; one
    channel serves every service on that server.
-6. **Write a PC test** by copying `CalcServiceTest`.
-7. **Delete the stand-ins:** `calc.proto`, `CalcService`, `Png`, `CalcServiceTest`,
-   their `LocalServiceHost` lines, and the Examples action. (The radios' stand-in is
-   `StandInRadios`, 4.5.)
+6. **Write a PC test** with an in-process server, as the terrain tests do (Part 5).
+7. **If the team's own propagation service replaces this one:** delete `propagation.proto`,
+   `PropagationService`, `Itm`, `Colours`, `Png` and their `LocalServiceHost` lines, and point
+   the plugin's `coverage()` at their rpc. (The radios' stand-in is `StandInRadios`, 4.2.)
 8. **Rename:** the libraries (`group` in `services/build.gradle`, the project names in
    `services/settings.gradle`; keep them equal to the artifact names, which `includeBuild`
    relies on) and the services app's `applicationId`, with `GrpcChannels.SERVICES_PACKAGE` to
@@ -1168,8 +1181,8 @@ After that, every services change is: bump `version`, publish, update the versio
 # Part 7: Building, testing, and trying it on a device
 
 ```bash
-./gradlew -p services test        # service tests on your PC
-./gradlew -p services publishToMavenLocal   # publish calc-proto for the plugin
+./gradlew -p services build publishToMavenLocal   # build the services, publish services-proto
+./gradlew testCivDebugUnitTest    # the plugin's PC tests (terrain service, terrain link, pickers)
 ./gradlew -p services-app installDebug      # build and install the local services app
 ./gradlew assembleCivDebug        # APK: app/build/outputs/apk/civ/debug/
 ./gradlew assembleCivRelease      # release APK - test this before fielding
@@ -1181,46 +1194,50 @@ On a device:
    `adb install services-app/build/outputs/apk/debug/local-services-app-debug.apk`) and the
    plugin's debug APK, and load the plugin from ATAK's plugin manager.
 2. Open the pane (toolbar button). "Run services on device" is ticked.
-3. Press the three calculation buttons. **Optimise route** and **Render heatmap** show a
-   progress bar, then the result (the heatmap appears below the text). Press **Cancel
-   calculation** part-way: the text shows `CANCELLED` and the service stops working.
+3. Load elevation data for an area into ATAK (DTED2 in `/sdcard/atak/DTED/`), pan there, and run
+   **Examples → Coverage map** with the defaults. The progress bar runs, then the map appears with
+   its scale bottom left, and the status strip shows the coverage % and the timings (4.1). Run
+   it again and press the ✕ part-way: the strip shows `CANCELLED` and the service stops.
 4. Check the services app's process and the logs:
    ```bash
    adb shell ps -A | grep com.example.localservices   # appears after the first local call
    adb logcat -s LocalServiceHost TerrainServiceHost TakElevationProvider   # "... started"
    ```
-5. With some elevation data loaded in ATAK, run **4. Line of sight**: it reports clear or blocked
+5. Run **Examples → Line of sight**: it reports clear or blocked
    between the self marker and the map centre. Force-stop the services app
    (`adb shell am force-stop com.example.localservices`) and run it again: it still works, as it
    doesn't use the services app. Kill `:terrain` instead (debug build: find its pid with
    `adb shell ps -A | grep :terrain`, then
    `adb shell run-as com.atakmap.android.localsvctemplate.plugin kill <pid>`): `TakElevationProvider`
    logs that it attaches again, and the next call works.
-6. Untick the box and enter a real server's `host:port` to run the same buttons remotely.
+6. In the plugin's settings, untick "Run services on device" and enter a real server's
+   `host:port` to run the same coverage call remotely.
 
 **Debugging the service code:** in Android Studio, choose *Run → Attach Debugger to Android
 Process* and pick `com.example.localservices`. Breakpoints in
-`CalcService` then work as usual.
+`PropagationService` then work as usual.
 
 # Part 8: Troubleshooting
 
 | You see | Likely cause / fix |
 |---|---|
-| `Could not find com.example:calc-proto:x.y.z` | That version hasn't been published where the plugin looks. Run `./gradlew -p services publishToMavenLocal`, or check the version in `app/build.gradle` matches `services/build.gradle` (Part 5). |
+| `Could not find com.example:services-proto:x.y.z` | That version hasn't been published where the plugin looks. Run `./gradlew -p services publishToMavenLocal`, or check the version in `app/build.gradle` matches `services/build.gradle` (Part 5). |
 | Service changes don't show up in the plugin | The plugin uses the published library, not `services/` source. Bump the version and publish, or use `includeBuild('services')` while developing (Part 5). |
 | `PERMISSION_DENIED` on local calls | A security check refused the connection (2.4). For another ATAK build, add its package name to `ATAK_PACKAGES` in the services app's `LocalServiceHost`. If you renamed the services app, update `GrpcChannels.SERVICES_PACKAGE`. |
 | `UNAVAILABLE` or `DEADLINE_EXCEEDED` on local calls, and `LocalServiceHost` never logs | The services app isn't installed, or ATAK can't see it (2.3): check `VisibleToAtak` is in its manifest, and `adb shell dumpsys package queries` for ATAK. |
 | `UNAVAILABLE` or `DEADLINE_EXCEEDED` on local calls, and `LocalServiceHost` logs an error | The server didn't start: see the log. |
 | Elevation calls: `UNAVAILABLE: no terrain` | No elevation provider registered (2.6): ATAK or the plugin isn't running, or `TakElevationProvider` can't bind to `:terrain`. Check `adb logcat -s TakElevationProvider`, and `GetStats().provider_attached`. |
 | Line of sight `NO_DATA`, or `has_data: false` everywhere | ATAK has no elevation data there. Load DTED/SRTM for the area; `GetStats` shows the no-data posts per grid. |
-| `RESOURCE_EXHAUSTED: the points span N tiles` | One call covers more than ~512 blocks (~0.5 M km²) of ground (2.6). Split it. |
+| `RESOURCE_EXHAUSTED: the points span N tiles` | One call covers more than ~512 tiles (~0.5 M km²) of ground (2.6). Split it. |
 | Elevation calls slow the first time over an area | Each new tile is fetched from ATAK. `adb shell setprop log.tag.TakElevationProvider DEBUG` logs each grid's time; `GetStats` shows `fetch_ms_mean`/`max`. |
 | `UNAVAILABLE` on remote calls | Wrong `host:port`, the server is down, or the network blocks the port. |
-| `UNIMPLEMENTED` | The service isn't registered (`addService` missing), or the plugin and the service were built from different `.proto` versions (check the `calc-proto` version against the server's, or the installed services app's, 2.7). |
+| `UNIMPLEMENTED` | The service isn't registered (`addService` missing), or the plugin and the service were built from different `.proto` versions (check the `services-proto` version against the server's, or the installed services app's, 2.7). |
 | Works in debug, fails in release | A ProGuard keep rule is missing for a library that looks classes up by name; add it in `app/proguard-gradle.txt`. |
 | Build error in generated code or in a service class mentioning descriptors, `JsonFormat` or `Any` | Full-protobuf-only features (1.4). |
-| `RESOURCE_EXHAUSTED: ... larger than max` | A reply is over the channel's size limit. Raise `MAX_MESSAGE_BYTES` in `GrpcChannels` (4.3). |
-| A long calculation fails with `DEADLINE_EXCEEDED` | The deadline is shorter than the job. Size it for the job (4.2). |
+| `RESOURCE_EXHAUSTED: ... larger than max` | A reply is over the channel's size limit. Raise `MAX_MESSAGE_BYTES` in `GrpcChannels` (4.1). |
+| A long calculation fails with `DEADLINE_EXCEEDED` | The deadline is shorter than the job. Size it for the job (4.1). |
+| Coverage: `INVALID_ARGUMENT: too much to model` | Over 8 million cells along radials. Use a larger cell size, a shorter range or fewer transmitters (4.1). |
+| Coverage map all one colour, or `no_data_points` high | Little or no elevation data under the area: ATAK has none loaded there (points without data count as sea level). |
 | Callbacks freeze the pane | Heavy work in `onNext`. Callbacks run on the UI thread, so move the work to a background thread. |
 
 # Glossary
@@ -1256,15 +1273,18 @@ Process* and pick `com.example.localservices`. Breakpoints in
 - **Protobuf lite:** the smaller protobuf flavour recommended for Android (1.4).
 - **Local services app:** the separate APK (`services-app/`, `com.example.localservices`)
   where the on-device services run, outside ATAK.
-- **Terrain link:** the long-lived call the plugin holds open into the local services, so they
-  can ask it for ATAK's elevation data (2.6).
+- **Terrain link:** the AIDL link from ATAK's process to the plugin's `:terrain` process, through
+  which the TAK terrain service gets ATAK's heights (2.6).
+- **Longley-Rice / ITM:** the Irregular Terrain Model: radio path loss over a terrain profile (4.1).
+- **Radial:** a profile from a transmitter straight out to the range; coverage uses one per
+  fraction of a degree and models every point on it (4.1).
 
 **Changes from the stock `samples/plugintemplate`:**
 - package renamed to `com.atakmap.android.localsvctemplate.plugin`;
 - `compileSdk 34` (36 fails to configure on this machine; 34 matches the other plugins here);
 - `minSdkVersion 27`;
-- `services` build added (standalone; publishes `com.example:calc-proto` and
-  `com.example:calc-services`), and the plugin depends on the published `calc-proto`;
+- `services` build added (standalone; publishes `com.example:services-proto` and
+  `com.example:services-impl`), and the plugin depends on the published `services-proto`;
 - `services-app` added: the local services as their own APK;
 - `testImplementation junit` added (the stock template's own test doesn't compile without it);
 - gRPC and protobuf keep rules added to `app/proguard-gradle.txt`.

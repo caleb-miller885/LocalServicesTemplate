@@ -6,7 +6,7 @@
 //   ../gradlew -p services-app assembleDebug        (or installDebug)
 //
 // It builds the services from source (../services), so the app always carries the current
-// service code. The plugin instead uses the published calc-proto library, pinned to a version.
+// service code. The plugin instead uses the published services-proto library, pinned to a version.
 pluginManagement {
     repositories {
         google()

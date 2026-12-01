@@ -4,7 +4,7 @@ import com.atakmap.android.maps.MapItem;
 import com.atakmap.android.maps.Marker;
 
 /**
- * A waypoint of the optimised route: a marker carrying {@link #KEY_IS_WAYPOINT} and its place in
+ * A waypoint (e.g. of a planned route): a marker carrying {@link #KEY_IS_WAYPOINT} and its place in
  * the visiting order ({@link #KEY_ORDER}, 0 = start).
  */
 public class WaypointDto {

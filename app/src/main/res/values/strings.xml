@@ -12,22 +12,16 @@
     <string name="remote_address_default">10.0.0.5:9090</string>
     <string name="pref_services">Services</string>
     <string name="pref_local_summary">Off: use the remote service below</string>
-    <string name="pref_algorithms">Route optimisation</string>
-    <string name="pref_algorithm">Algorithm</string>
-    <string name="pref_algorithms_loading">Asking the service for its algorithms…</string>
-    <string name="pref_algorithms_failed">Couldn\'t reach the service</string>
-    <string name="pref_tool_summary">Service endpoint and optimisation settings</string>
-    <string name="calc_examples">Calculation examples</string>
-    <string name="range_bearing">1. Range/bearing: self to map centre (request, answer)</string>
-    <string name="optimise_route">2. Optimise route (progress, then result)</string>
-    <string name="render_heatmap">3. Coverage map around map centre (progress, then the image on the map)</string>
-    <string name="line_of_sight">4. Line of sight, self to map centre (TAK terrain service, ATAK elevation data)</string>
+    <string name="pref_tool_summary">Where the services run</string>
+    <string name="examples">Examples</string>
+    <string name="coverage_centre">Coverage map, transmitter at map centre (Longley-Rice over ATAK terrain)</string>
+    <string name="line_of_sight">Line of sight, self to map centre (TAK terrain service, ATAK elevation data)</string>
     <string name="cancel">Cancel calculation</string>
 
     <!-- Action icons along the top (descriptions, shown on long-press) -->
     <string name="action_zones">Draw zones</string>
     <string name="action_coverage">Coverage for the ticked nodes</string>
-    <string name="action_examples">Calculation examples</string>
+    <string name="action_examples">Examples</string>
     <string name="action_settings">Settings</string>
     <string name="node_settings">Equipment settings</string>
 
@@ -39,7 +33,7 @@
     <string name="caption_waypoints">Tap to pan</string>
     <string name="caption_zones">Open a zone to assign nodes  \u00b7  tap to pan</string>
     <string name="empty_nodes">No nodes reporting yet</string>
-    <string name="empty_waypoints">No optimised route yet\nRun Optimise route from the examples icon</string>
+    <string name="empty_waypoints">No waypoints yet</string>
     <string name="empty_zones">No zones drawn yet\nTap the zones icon at the top</string>
 
     <!-- Zone toolbar -->

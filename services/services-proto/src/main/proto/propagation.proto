@@ -1,0 +1,123 @@
+// Propagation: radio coverage maps from the Longley-Rice Irregular Terrain Model (ITM 1.2.2,
+// point-to-point mode) over terrain profiles from the Elevation service.
+//
+// On the device the Elevation service is the ATAK plugin's TAK terrain service (ATAK's elevation
+// data); remotely it's the elevation microservice. The propagation service doesn't know which.
+syntax = "proto3";
+
+package propagation;
+
+option java_package = "com.example.propagation.proto";
+option java_multiple_files = true;
+
+service Propagation {
+  // A coverage map: the signal received at every cell around one or more transmitters, as a
+  // coloured image. Streams Progress while it works, then the result, then ends. Cancel the call
+  // to stop the work. Fails with INVALID_ARGUMENT for bad parameters and UNAVAILABLE when the
+  // Elevation service can't be reached.
+  rpc Coverage (CoverageRequest) returns (stream CoverageUpdate);
+}
+
+message LatLon {
+  double lat = 1;   // degrees, -90..90
+  double lon = 2;   // degrees, -180..180
+}
+
+// A lat/lon box, in degrees.
+message GeoBounds {
+  double north = 1;
+  double south = 2;
+  double east = 3;
+  double west = 4;
+}
+
+message Progress {
+  double fraction = 1;   // 0..1
+  string message = 2;
+}
+
+// Every number with a default: 0 (unset) means the default.
+message CoverageRequest {
+  repeated LatLon transmitters = 1;   // 1..20; each cell shows the strongest
+  GeoBounds bounds = 2;               // the area of the image; required
+  double range_m = 3;                 // modelled out to this far from each transmitter. Default 10 km, max 100 km
+  double cell_m = 4;                  // pixel size and profile spacing. Default 30 m (DTED2 posts), min 10 m
+
+  // The radio
+  double frequency_mhz = 5;           // 20..20000; required
+  double tx_power_dbm = 6;            // default 37 dBm (5 W)
+  double tx_gain_dbi = 7;             // antenna gains, default 0 dBi; minus cable losses if any
+  double rx_gain_dbi = 8;
+  double tx_height_m = 9;             // above ground. Default 10 m
+  double rx_height_m = 10;            // above ground. Default 2 m
+  Polarization polarization = 11;
+
+  // The environment (ITM)
+  Ground ground = 12;                 // default AVERAGE
+  Climate climate = 13;               // default CONTINENTAL_TEMPERATE
+  double refractivity_n = 14;         // surface refractivity, N-units. Default 301
+
+  // Statistics: the signal is at least what's shown for reliability_pct of the time and
+  // locations, with confidence_pct confidence. Default 50 / 50 (the median). 90 is cautious.
+  double reliability_pct = 15;        // 1..99
+  double confidence_pct = 16;         // 1..99
+
+  // The colour scale: weakest_dbm and below is transparent (no coverage); strongest_dbm and
+  // above is the strongest colour. Default -100 .. -50 dBm.
+  double weakest_dbm = 17;
+  double strongest_dbm = 18;
+}
+
+enum Polarization {
+  VERTICAL = 0;
+  HORIZONTAL = 1;
+}
+
+// Ground electrical constants (relative permittivity, conductivity S/m), as ITM's guidance.
+enum Ground {
+  AVERAGE = 0;          // 15, 0.005
+  POOR = 1;             // 4, 0.001
+  GOOD = 2;             // 25, 0.020
+  FRESH_WATER = 3;      // 81, 0.010
+  SEA_WATER = 4;        // 81, 5.0
+}
+
+// ITM radio climates.
+enum Climate {
+  CONTINENTAL_TEMPERATE = 0;
+  EQUATORIAL = 1;
+  CONTINENTAL_SUBTROPICAL = 2;
+  MARITIME_SUBTROPICAL = 3;
+  DESERT = 4;
+  MARITIME_TEMPERATE_LAND = 5;
+  MARITIME_TEMPERATE_SEA = 6;
+}
+
+message CoverageResult {
+  string mime_type = 1;     // "image/png"
+  int32 width = 2;
+  int32 height = 3;
+  bytes data = 4;           // the image. Pixels evenly spaced in lat/lon (EPSG:4326), fully
+                            // transparent (below weakest_dbm or out of range) or fully opaque
+  GeoBounds bounds = 5;     // the image's edges (the request's bounds)
+  double weakest_dbm = 6;   // the scale used, for the legend
+  double strongest_dbm = 7;
+
+  // What it took, for comparing areas and settings
+  int32 profiles = 8;           // radial profiles fetched from the Elevation service
+  int64 profile_points = 9;
+  int64 itm_calls = 10;
+  double terrain_ms = 11;       // waiting on the Elevation service (summed over workers)
+  double itm_ms = 12;           // running ITM (summed over workers)
+  double total_ms = 13;         // wall clock
+  int32 workers = 14;
+  int32 covered_pct = 15;       // cells at or above weakest_dbm, of those in range
+  int64 no_data_points = 16;    // profile points without elevation data (treated as 0 m)
+}
+
+message CoverageUpdate {
+  oneof kind {
+    Progress progress = 1;
+    CoverageResult result = 2;
+  }
+}

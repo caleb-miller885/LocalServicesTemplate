@@ -1,9 +1,9 @@
 // The services are their own Gradle build, standing in for the services team's repo. Two
 // libraries, versioned together:
 //
-//   calc-proto     the contract: the .proto files and the gRPC lite code generated from them.
+//   services-proto the contract: the .proto files and the gRPC lite code generated from them.
 //                  The PLUGIN depends on this only - it needs the stubs, not the implementations.
-//   calc-services  the service implementations (plain Java). The SERVICES APP (../services-app)
+//   services-impl  the service implementations (plain Java). The SERVICES APP (../services-app)
 //                  runs these; the PC tests run them too.
 //
 //   ../gradlew -p services test publishToMavenLocal
@@ -23,4 +23,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = 'services'
-include 'calc-proto', 'calc-services'
+include 'services-proto', 'services-impl'

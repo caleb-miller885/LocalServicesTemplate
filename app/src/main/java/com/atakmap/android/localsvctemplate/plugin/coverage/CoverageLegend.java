@@ -26,11 +26,11 @@ import java.util.Locale;
 final class CoverageLegend {
 
     /**
-     * Strongest to weakest. Must match the colours the service paints the PNG with
-     * (CalcService.colour: red, yellow, green, cyan, blue).
+     * Strongest to weakest: yellow through orange and magenta to dark purple ("plasma"). Must match
+     * the colours the propagation service paints the PNG with (Colours.STOPS, reversed).
      */
     static final int[] DEFAULT_COLOURS = {
-            Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN, Color.BLUE };
+            0xFFF0F921, 0xFFFCA636, 0xFFE16462, 0xFFB12A90, 0xFF6A00A8, 0xFF0D0887 };
 
     // sizes in dp
     private static final float PAD = 4, BAR_W = 7, BAR_H = 56, TICK = 3, GAP = 2, TEXT = 9;
