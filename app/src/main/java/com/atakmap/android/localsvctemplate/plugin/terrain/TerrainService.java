@@ -1,6 +1,19 @@
 package com.atakmap.android.localsvctemplate.plugin.terrain;
 
+import android.app.Service;
+import android.content.Intent;
+import android.os.Binder;
+import android.os.IBinder;
+import android.os.RemoteException;
+import android.os.SharedMemory;
+import android.system.ErrnoException;
+
+import com.atakmap.android.localsvctemplate.plugin.BuildConfig;
+import com.atakmap.android.localsvctemplate.plugin.GrpcChannels;
+import com.atakmap.android.localsvctemplate.plugin.localsvc.AllowPackages;
+import com.example.elevation.TerrainIpc;
 import com.example.elevation.TerrainServiceIPC;
+import com.example.localservices.ITerrainServiceIPC;
 import com.example.elevation.proto.BulkElevationRequest;
 import com.example.elevation.proto.BulkElevationResponse;
 import com.example.elevation.proto.BulkGeoidRequest;
@@ -18,28 +31,39 @@ import com.example.elevation.proto.ProfilePoint;
 import com.example.elevation.proto.ProfileRequest;
 import com.example.elevation.proto.ProfileResponse;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
+import io.grpc.Status;
 import io.grpc.StatusException;
 
 /**
- * The TAK terrain service: elevation.proto's Elevation service (as {@link TerrainServiceIPC}),
- * running inside ATAK's process on ATAK's elevation data. The local services app calls it over
- * Binder (TerrainLink); the plugin can call it directly (off the UI thread).
+ * The TAK terrain service: elevation.proto's Elevation service (as {@link TerrainServiceIPC}) on
+ * ATAK's elevation data. An Android service in the plugin's own ":terrain" process (manifest), so
+ * other apps can bind to it; ATAK's elevation is only in ATAK's process, so it gets it from there:
  *
- * Every height comes from one place, {@link #heights}:
- *  - tile cache on (the default): sampled from {@link TileCache}'s tiles;
- *  - tile cache off: straight from ATAK's getElevation, one call per request, no cache at all.
- * Profiles are sampled once at the points asked for (the waypoints, or max_points along the
- * path) and those heights are what's returned - nothing is resampled or re-interpolated after.
- * Line of sight is a profile from `from` to `to`, a point every ~30 m (the grid), then geometry.
+ *   ATAK (TakElevation)  --bind, ITerrainSetup.attach(ITakElevation)-->  here
+ *   services app         --bind ACTION_TERRAIN, ITerrainServiceIPC---->  here --tiles--> ATAK
+ *
+ * Calls made before ATAK attaches, or after it has gone, fail with UNAVAILABLE.
+ *
+ * Every height is sampled from {@link TileCache}'s tiles of ATAK's data. Profiles are sampled
+ * once at the points asked for (the waypoints, or max_points along the path) and those heights
+ * are what's returned - nothing is resampled after. Line of sight is a profile from `from` to
+ * `to`, a point every ~30 m (the tiles' spacing), then geometry.
  *
  * Every call checks its whole request first (INVALID_ARGUMENT, naming the bad item), then
- * computes on the calling thread.
+ * computes on the calling (Binder) thread.
  */
-public final class TerrainService implements TerrainServiceIPC {
+public class TerrainService extends Service implements TerrainServiceIPC {
+
+    /** What the local services app binds with. Anything else (ATAK) gets ITerrainSetup. */
+    public static final String ACTION_TERRAIN = "com.example.localservices.TERRAIN";
 
     static final int MAX_PROFILE_WAYPOINTS = 100_000;
     static final int MAX_PROFILE_POINTS = 100_000;
@@ -48,45 +72,132 @@ public final class TerrainService implements TerrainServiceIPC {
     static final int MAX_BULK_LOS = 10_000;
     static final int MAX_LOS_SAMPLES = 100_000;
 
-    private final TakElevation tak;
-    private final long cacheBytes;
-    private volatile TileCache cache; // null: tile cache off
+    private final TileCache cache = new TileCache();
+    private volatile ITakElevation tak; // null: ATAK hasn't attached
 
-    public TerrainService(TakElevation tak, boolean tileCache) {
-        this(tak, tileCache, TileCache.DEFAULT_MAX_BYTES);
+    private AllowPackages atak, atakAndServices; // who may call; set in onCreate
+    // a reply's sender gets its own handle when it's sent; ours is closed after
+    private final ScheduledExecutorService closer = Executors.newSingleThreadScheduledExecutor();
+
+    // ---- the Android service ------------------------------------------------------------------
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        atak = new AllowPackages(this, BuildConfig.ATAK_PACKAGE_NAME);
+        atakAndServices = new AllowPackages(this, BuildConfig.ATAK_PACKAGE_NAME, GrpcChannels.SERVICES_PACKAGE);
     }
 
-    public TerrainService(TakElevation tak, boolean tileCache, long cacheBytes) {
-        this.tak = tak;
-        this.cacheBytes = cacheBytes;
-        setTileCache(tileCache);
+    @Override
+    public IBinder onBind(Intent intent) {
+        return ACTION_TERRAIN.equals(intent.getAction()) ? ipc : setup;
     }
 
-    /** On: heights from cached tiles. Off: straight from ATAK, and the tiles are let go. */
-    public synchronized void setTileCache(boolean on) {
-        if (!on)
-            cache = null;
-        else if (cache == null)
-            cache = new TileCache(tak, cacheBytes);
+    @Override
+    public void onDestroy() {
+        closer.shutdown();
+        super.onDestroy();
     }
 
-    public boolean tileCache() {
-        return cache != null;
+    private static void check(AllowPackages callers) {
+        int uid = Binder.getCallingUid();
+        if (!callers.checkAuthorization(uid).isOk())
+            throw new SecurityException("uid " + uid + " may not use the terrain service");
     }
 
-    // ---- heights: the one place they come from ------------------------------------------------
+    /** ATAK hands over its elevation; gets the terrain service back for the plugin's own calls. */
+    private final ITerrainSetup.Stub setup = new ITerrainSetup.Stub() {
+        @Override
+        public ITerrainServiceIPC attach(ITakElevation tak) {
+            check(atak);
+            TerrainService.this.tak = tak;
+            return ipc;
+        }
+    };
+
+    /** The terrain service over Binder: requests and replies in shared memory, see {@link #client}. */
+    private final ITerrainServiceIPC.Stub ipc = new ITerrainServiceIPC.Stub() {
+        @Override
+        public SharedMemory call(String method, SharedMemory request) {
+            check(atakAndServices);
+            try {
+                SharedMemory reply = write(TerrainIpc.serve(TerrainService.this, method, read(request)));
+                closer.schedule(reply::close, 10, TimeUnit.SECONDS);
+                return reply;
+            } catch (ErrnoException e) {
+                throw new IllegalStateException("terrain service: " + e); // carried to the caller
+            } finally {
+                request.close();
+            }
+        }
+    };
+
+    /** The terrain service bound with ITerrainServiceIPC, as typed calls. */
+    static TerrainServiceIPC client(ITerrainServiceIPC binder) {
+        return TerrainIpc.client((method, request) -> {
+            try {
+                SharedMemory in = write(request);
+                try {
+                    SharedMemory reply = binder.call(method, in);
+                    try {
+                        return read(reply);
+                    } finally {
+                        reply.close();
+                    }
+                } finally {
+                    in.close();
+                }
+            } catch (RemoteException e) {
+                throw Status.UNAVAILABLE.withDescription("the terrain service went away").withCause(e).asException();
+            } catch (ErrnoException e) {
+                throw Status.INTERNAL.withDescription("shared memory: " + e).asException();
+            }
+        });
+    }
+
+    /** Bytes in shared memory as an int length then the bytes: replies can be MBs, past Binder's 1 MB. */
+    private static SharedMemory write(byte[] data) throws ErrnoException {
+        SharedMemory mem = SharedMemory.create("terrain-ipc", 4 + data.length);
+        ByteBuffer b = mem.mapReadWrite();
+        try {
+            b.putInt(data.length).put(data);
+        } finally {
+            SharedMemory.unmap(b);
+        }
+        return mem;
+    }
+
+    private static byte[] read(SharedMemory mem) throws ErrnoException {
+        ByteBuffer b = mem.mapReadOnly();
+        try {
+            byte[] out = new byte[b.getInt()];
+            b.get(out);
+            return out;
+        } finally {
+            SharedMemory.unmap(b);
+        }
+    }
+
+    // ---- heights: all from the tile cache ------------------------------------------------
+
+    /** ATAK couldn't be reached (it closed): the call fails UNAVAILABLE. */
+    static final class AtakGone extends RuntimeException {
+        AtakGone(RemoteException e) {
+            super(e);
+        }
+    }
 
     /** HAE (NaN = no data) and geoid height at each point. */
-    private void heights(double[] lat, double[] lon, double[] hae, double[] geoid) {
-        TileCache c = cache;
-        if (c != null) {
-            c.sample(lat, lon, hae, geoid);
-            return;
+    private void heights(double[] lat, double[] lon, double[] hae, double[] geoid) throws StatusException {
+        ITakElevation t = tak;
+        if (t == null)
+            throw Status.UNAVAILABLE.withDescription("no terrain: ATAK with the plugin is not running")
+                    .asException();
+        try {
+            cache.sample(t, lat, lon, hae, geoid);
+        } catch (AtakGone e) {
+            throw Status.UNAVAILABLE.withDescription("ATAK went away").withCause(e).asException();
         }
-        double[] h = tak.points(lat, lon);
-        System.arraycopy(h, 0, hae, 0, hae.length);
-        for (int i = 0; i < lat.length; i++)
-            geoid[i] = tak.geoid(lat[i], lon[i]);
     }
 
     /** A path's points with their heights. */
@@ -102,7 +213,7 @@ public final class TerrainService implements TerrainServiceIPC {
     }
 
     /** The profile method: heights at exactly the path's points. Used by profiles and LOS alike. */
-    private Profile profile(Geo.Path path) {
+    private Profile profile(Geo.Path path) throws StatusException {
         double[] hae = new double[path.size()], geoid = new double[path.size()];
         heights(path.lat, path.lon, hae, geoid);
         return new Profile(path, hae, geoid);
@@ -177,7 +288,9 @@ public final class TerrainService implements TerrainServiceIPC {
     public GeoidResponse getGeoid(GeoidRequest request) throws StatusException {
         Geo.check(request.getPoint(), "point");
         double lat = request.getPoint().getLat(), lon = request.getPoint().getLon();
-        return GeoidResponse.newBuilder().setLat(lat).setLon(lon).setGeoidM(tak.geoid(lat, lon)).build();
+        double[] hae = new double[1], geoid = new double[1];
+        heights(new double[] { lat }, new double[] { lon }, hae, geoid);
+        return GeoidResponse.newBuilder().setLat(lat).setLon(lon).setGeoidM(geoid[0]).build();
     }
 
     @Override
@@ -187,10 +300,16 @@ public final class TerrainService implements TerrainServiceIPC {
             throw Geo.invalid(points.size() + " points, max " + MAX_BULK_POINTS);
         for (int i = 0; i < points.size(); i++)
             Geo.check(points.get(i), "points[" + i + "]");
+        double[] lat = new double[points.size()], lon = new double[points.size()];
+        for (int i = 0; i < lat.length; i++) {
+            lat[i] = points.get(i).getLat();
+            lon[i] = points.get(i).getLon();
+        }
+        double[] hae = new double[lat.length], g = new double[lat.length];
+        heights(lat, lon, hae, g);
         BulkGeoidResponse.Builder out = BulkGeoidResponse.newBuilder();
-        for (LatLon p : points)
-            out.addResponses(GeoidResponse.newBuilder().setLat(p.getLat()).setLon(p.getLon())
-                    .setGeoidM(tak.geoid(p.getLat(), p.getLon())));
+        for (int i = 0; i < lat.length; i++)
+            out.addResponses(GeoidResponse.newBuilder().setLat(lat[i]).setLon(lon[i]).setGeoidM(g[i]));
         return out.build();
     }
 
@@ -223,7 +342,7 @@ public final class TerrainService implements TerrainServiceIPC {
 
     // ---- computations -----------------------------------------------------------------------
 
-    private ProfileResponse profileResponse(ProfileRequest r) {
+    private ProfileResponse profileResponse(ProfileRequest r) throws StatusException {
         Geo.Path path = r.getMaxPoints() == 0
                 ? Geo.polyline(r.getWaypointsList())
                 : Geo.resample(r.getWaypointsList(), r.getMaxPoints());
@@ -244,12 +363,12 @@ public final class TerrainService implements TerrainServiceIPC {
     }
 
     /**
-     * A profile from `from` to `to` at the grid's spacing (~30 m), then: add the earth's
+     * A profile from `from` to `to` at the tiles' spacing (~30 m), then: add the earth's
      * curvature (bulge, with the k-factor) and compare each point with the straight line between
      * the two ends. Points without data don't block; the ends themselves aren't checked (the
      * observer stands there).
      */
-    private LosResponse lineOfSight(LosRequest r) {
+    private LosResponse lineOfSight(LosRequest r) throws StatusException {
         LatLon a = r.getFrom(), b = r.getTo();
         double range = Geo.distance(a.getLat(), a.getLon(), b.getLat(), b.getLon());
         int n = (int) Math.min(MAX_LOS_SAMPLES, Math.max(2, Math.ceil(range / TileCache.SPACING_M) + 1));

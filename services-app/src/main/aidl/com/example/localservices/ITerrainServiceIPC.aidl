@@ -1,4 +1,5 @@
-// The TAK terrain service, implemented in ATAK's process by the plugin and called by this app.
+// The TAK terrain service, implemented by the plugin (TerrainService, its ":terrain" process)
+// and bound to directly by this app.
 // Carries TerrainServiceIPC calls (services-proto) as bytes, encoded by TerrainIpc: the typed
 // contract is that Java interface, so this file never changes when elevation.proto grows.
 //

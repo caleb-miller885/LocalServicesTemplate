@@ -1,6 +1,10 @@
 package com.example.localservices;
 
-import android.os.Binder;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.os.IBinder;
 import android.os.RemoteException;
 import android.os.SharedMemory;
 import android.system.ErrnoException;
@@ -15,63 +19,74 @@ import io.grpc.Status;
 import io.grpc.StatusException;
 
 /**
- * This app's end of the TAK terrain service: the terrain service runs inside ATAK (the plugin),
- * binds here with ACTION_TERRAIN and registers itself through ITerrainHost; calls then go to it
- * over ITerrainServiceIPC. As a {@link TerrainIpc.Transport}, so LocalServiceHost can wrap it:
+ * This app's connection to the TAK terrain service: an Android service in the ATAK plugin's APK
+ * (its ":terrain" process), bound here directly with ACTION_TERRAIN, called over
+ * ITerrainServiceIPC. As a {@link TerrainIpc.Transport}, so LocalServiceHost can wrap it:
  *
  *   TerrainServiceIPC terrain = TerrainIpc.client(takTerrain);   // typed calls
  *   TerrainIpc.asGrpc(terrain)                                    // the Elevation gRPC service
  *
- * One registration at a time: a new one (ATAK restarted) replaces the old. While ATAK isn't
- * registered, calls wait up to ATTACH_WAIT_MS for it, then fail with UNAVAILABLE.
+ * Calls made while it isn't bound yet wait up to CONNECT_WAIT_MS, then fail with UNAVAILABLE.
+ * Android restarts the terrain service if it dies, and this reconnects.
  */
-final class TakTerrain implements TerrainIpc.Transport {
+final class TakTerrain implements TerrainIpc.Transport, ServiceConnection {
     private static final String TAG = "TakTerrain";
 
-    /** The action the plugin binds LocalServiceHost with to register its terrain service. */
+    static final String PLUGIN_PACKAGE = "com.atakmap.android.localsvctemplate.plugin";
+    static final String TERRAIN_SERVICE = PLUGIN_PACKAGE + ".terrain.TerrainService";
+    /** The plugin's TerrainService answers this action with ITerrainServiceIPC. */
     static final String ACTION_TERRAIN = "com.example.localservices.TERRAIN";
-    static final long ATTACH_WAIT_MS = 5_000;
+    static final long CONNECT_WAIT_MS = 5_000;
 
-    private final AllowPackages atak;
+    private final Context context;
     private final Object lock = new Object();
     private ITerrainServiceIPC current; // guarded by lock
 
-    final ITerrainHost.Stub host = new ITerrainHost.Stub() {
-        @Override
-        public void registerTerrain(ITerrainServiceIPC terrain) {
-            // the plugin's code runs in ATAK's process, so the caller is ATAK
-            if (!atak.checkAuthorization(Binder.getCallingUid()).isOk())
-                throw new SecurityException("only ATAK may provide terrain");
-            try {
-                terrain.asBinder().linkToDeath(() -> detach(terrain), 0);
-            } catch (RemoteException e) {
-                return; // already dead
-            }
-            synchronized (lock) {
-                current = terrain;
-                lock.notifyAll();
-            }
-            Log.i(TAG, "ATAK's terrain service registered");
-        }
-    };
-
-    TakTerrain(AllowPackages atak) {
-        this.atak = atak;
+    TakTerrain(Context context) {
+        this.context = context;
     }
 
-    private void detach(ITerrainServiceIPC terrain) {
+    void start() {
+        Intent i = new Intent(ACTION_TERRAIN).setClassName(PLUGIN_PACKAGE, TERRAIN_SERVICE);
+        if (!context.bindService(i, this, Context.BIND_AUTO_CREATE))
+            Log.w(TAG, "no terrain service: is the ATAK plugin installed?");
+    }
+
+    void stop() {
+        context.unbindService(this);
+        set(null);
+    }
+
+    @Override
+    public void onServiceConnected(ComponentName name, IBinder service) {
+        set(ITerrainServiceIPC.Stub.asInterface(service));
+        Log.i(TAG, "terrain service connected");
+    }
+
+    @Override
+    public void onServiceDisconnected(ComponentName name) {
+        set(null);
+    }
+
+    /** The binding can't recover (the plugin was reinstalled): bind afresh. */
+    @Override
+    public void onBindingDied(ComponentName name) {
+        stop();
+        start();
+    }
+
+    private void set(ITerrainServiceIPC terrain) {
         synchronized (lock) {
-            if (current == terrain)
-                current = null;
+            current = terrain;
+            lock.notifyAll();
         }
-        Log.i(TAG, "ATAK's terrain service went away");
     }
 
     @Override
     public byte[] call(String method, byte[] request) throws StatusException {
         ITerrainServiceIPC terrain = await();
         if (terrain == null)
-            throw Status.UNAVAILABLE.withDescription("no terrain: ATAK with the plugin is not running")
+            throw Status.UNAVAILABLE.withDescription("no terrain: the ATAK plugin's terrain service isn't bound")
                     .asException();
         SharedMemory in = Shm.write(request);
         try {
@@ -81,15 +96,15 @@ final class TakTerrain implements TerrainIpc.Transport {
             } finally {
                 reply.close();
             }
-        } catch (RemoteException e) { // ATAK's process went away mid-call
-            throw Status.UNAVAILABLE.withDescription("ATAK went away").withCause(e).asException();
+        } catch (RemoteException e) { // the terrain service's process went away mid-call
+            throw Status.UNAVAILABLE.withDescription("the terrain service went away").withCause(e).asException();
         } finally {
             in.close();
         }
     }
 
     private ITerrainServiceIPC await() throws StatusException {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ATTACH_WAIT_MS);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CONNECT_WAIT_MS);
         synchronized (lock) {
             try {
                 long left;
@@ -106,7 +121,7 @@ final class TakTerrain implements TerrainIpc.Transport {
 
     /**
      * Bytes in shared memory, as an int length then the bytes: replies can be several MB, past
-     * Binder's 1 MB transaction limit. The plugin's TerrainLink has the same two methods.
+     * Binder's 1 MB transaction limit. The plugin's TerrainService has the same two methods.
      */
     static final class Shm {
         private Shm() {

@@ -28,10 +28,10 @@ import io.grpc.inprocess.InProcessServerBuilder;
  *
  * Services that call other services ("child" services) are given clients for them here, the same
  * way the server deployment gives them network clients:
- *  - Elevation: the TAK terrain service, which runs inside ATAK (the plugin). ATAK binds here with
- *    TakTerrain.ACTION_TERRAIN and registers it (TerrainServiceIPC over Binder); this app hosts it
- *    as the Elevation gRPC service on an in-process server, so services get an ordinary
- *    Elevation stub, as on a server;
+ *  - Elevation: the TAK terrain service, an Android service in the ATAK plugin (its ":terrain"
+ *    process). This app binds to it (TakTerrain, TerrainServiceIPC over Binder) and hosts it as
+ *    the Elevation gRPC service on an in-process server, so services get an ordinary Elevation
+ *    stub, as on a server;
  *  - a child service that also runs in this app: an in-process channel to it, the same way.
  */
 public class LocalServiceHost extends Service {
@@ -43,7 +43,7 @@ public class LocalServiceHost extends Service {
 
     private final IBinderReceiver binderReceiver = new IBinderReceiver();
     private Server server;
-    private TakTerrain takTerrain;   // ATAK's registration of its terrain service
+    private TakTerrain takTerrain;   // the binding to the plugin's terrain service
     private Server terrainServer;    // that, as the Elevation gRPC service, in-process
     private ManagedChannel terrain;  // to it
 
@@ -53,9 +53,10 @@ public class LocalServiceHost extends Service {
 
         AllowPackages atak = new AllowPackages(this, ATAK_PACKAGES);
 
-        // Child-service clients. The terrain service registers when the plugin starts; calls made
-        // before then wait a few seconds for it (TakTerrain).
-        takTerrain = new TakTerrain(atak);
+        // Child-service clients. Calls made before the terrain service is bound wait a few seconds
+        // for it (TakTerrain).
+        takTerrain = new TakTerrain(this);
+        takTerrain.start();
         try {
             terrainServer = InProcessServerBuilder.forName(TERRAIN_IN_PROCESS)
                     .addService(TerrainIpc.asGrpc(TerrainIpc.client(takTerrain)))
@@ -85,7 +86,7 @@ public class LocalServiceHost extends Service {
 
     @Override
     public IBinder onBind(Intent intent) {
-        return TakTerrain.ACTION_TERRAIN.equals(intent.getAction()) ? takTerrain.host : binderReceiver.get();
+        return binderReceiver.get();
     }
 
     @Override
@@ -96,6 +97,8 @@ public class LocalServiceHost extends Service {
             terrain.shutdownNow();
         if (terrainServer != null)
             terrainServer.shutdownNow();
+        if (takTerrain != null)
+            takTerrain.stop();
         super.onDestroy();
     }
 }

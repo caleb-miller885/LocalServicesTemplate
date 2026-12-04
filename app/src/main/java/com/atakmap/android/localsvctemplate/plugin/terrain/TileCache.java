@@ -1,5 +1,7 @@
 package com.atakmap.android.localsvctemplate.plugin.terrain;
 
+import android.os.RemoteException;
+
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -10,47 +12,40 @@ import java.util.concurrent.CompletionException;
 /**
  * Heights sampled from small tiles of ATAK's data, kept in memory.
  *
- * One grid worldwide, a post every 1" of arc, edges on whole arcseconds - DTED2's own posts
- * (below 50 deg), so with DTED2 the cached values are its raw heights. Cut into tiles of TILE x
- * TILE posts, each filled by one {@link TakElevation#grid} call (createHeightmap); neighbouring
- * tiles share their edge posts, so any point is sampled (bilinear, as ATAK samples DTED) from one
+ * A tile is TILE x TILE heights, one every 1" of arc, on whole arcseconds - DTED2's own posts
+ * (below 50 deg), so with DTED2 the cached values are its raw heights. Each is filled by one
+ * ITakElevation.getElevation call (createHeightmap); neighbouring tiles share their edge
+ * heights, so any point is sampled (bilinear, as ATAK samples DTED) from one
  * tile. Each tile also keeps the geoid height at its four corners: the geoid changes over
  * hundreds of km, so bilinear between them is exact to millimetres, and gives MSL for free.
  *
- * This lives in ATAK's process, which has a ~256 MB heap shared with everything else ATAK does:
- * tiles are small (64 KB) and the whole cache is capped (default 32 MB); least recently used
- * tiles go first.
+ * This lives in the terrain service's own process (its own heap, ~256 MB): tiles are small
+ * (64 KB) and the whole cache is capped (32 MB); least recently used tiles go first.
+ * A tile ATAK couldn't be reached for throws {@link TerrainService.AtakGone}.
  *
  * Thread-safe: many calls can sample at once; a tile wanted by several at once is filled once.
  */
 final class TileCache {
     static final double SPACING_DEG = 1.0 / 3600; // 1"
-    /** The grid's spacing in metres, north-south (~30.9 m). */
+    /** The spacing between heights in metres, north-south (~30.9 m). */
     static final double SPACING_M = 2 * Math.PI * Geo.EARTH_RADIUS_M / 360 / 3600;
 
     /** Posts per side: 127" (~3.9 km N-S) of 4-byte floats = 64 KB, a few ms to fill. */
     static final int TILE = 128;
-    static final long DEFAULT_MAX_BYTES = 32L * 1024 * 1024;
+    static final long MAX_BYTES = 32L * 1024 * 1024;
 
-    private final TakElevation tak;
-    private final long maxBytes;
 
     // access-ordered: iteration starts at the least recently used
     private final LinkedHashMap<Long, Tile> tiles = new LinkedHashMap<>(64, 0.75f, true); // guarded by this
     private long bytes; // guarded by this
     private final Map<Long, CompletableFuture<Tile>> filling = new ConcurrentHashMap<>();
 
-    TileCache(TakElevation tak, long maxBytes) {
-        this.tak = tak;
-        this.maxBytes = maxBytes;
-    }
-
     /**
      * Into hae and geoid: the heights at each point (hae NaN = no data; MSL = hae - geoid).
      * Fills missing tiles first, on this thread. Points next to each other (a profile) are
      * mostly in the same tile, so the tile is looked up only when it changes.
      */
-    void sample(double[] lat, double[] lon, double[] hae, double[] geoid) {
+    void sample(ITakElevation tak, double[] lat, double[] lon, double[] hae, double[] geoid) {
         final int cells = TILE - 1;
         long lastKey = Long.MIN_VALUE;
         Tile tile = null;
@@ -61,7 +56,7 @@ final class TileCache {
             int ty = (int) Math.floor(y / cells);
             long key = ((long) tx << 32) | (ty & 0xffffffffL);
             if (key != lastKey) {
-                tile = tile(key, tx, ty);
+                tile = tile(tak, key, tx, ty);
                 lastKey = key;
             }
             double fx = x - (double) tx * cells;           // 0 .. cells, from the west edge
@@ -96,7 +91,7 @@ final class TileCache {
 
     // ---- tiles ------------------------------------------------------------------------------
 
-    private Tile tile(long key, int tx, int ty) {
+    private Tile tile(ITakElevation tak, long key, int tx, int ty) {
         synchronized (this) {
             Tile t = tiles.get(key);
             if (t != null)
@@ -112,7 +107,7 @@ final class TileCache {
             }
         }
         try {
-            Tile t = fill(tx, ty);
+            Tile t = fill(tak, tx, ty);
             put(key, t);
             mine.complete(t);
             return t;
@@ -124,16 +119,20 @@ final class TileCache {
         }
     }
 
-    private Tile fill(int tx, int ty) {
+    private Tile fill(ITakElevation tak, int tx, int ty) {
         double span = SPACING_DEG * (TILE - 1);
         double west = -180 + tx * span, south = -90 + ty * span;
         double north = south + span, east = west + span;
-        float[] hae = tak.grid(north, south, east, west, TILE, TILE);
-        if (hae.length != TILE * TILE)
-            throw new IllegalStateException("ATAK gave " + hae.length + " heights, expected " + TILE * TILE);
-        return new Tile(hae, new double[] {
-                tak.geoid(north, west), tak.geoid(north, east),
-                tak.geoid(south, west), tak.geoid(south, east) });
+        try {
+            float[] hae = tak.getElevation(north, south, east, west, TILE, TILE);
+            if (hae == null || hae.length != TILE * TILE)
+                throw new IllegalStateException("ATAK gave the wrong number of heights for a tile");
+            // corners NW, NE, SW, SE
+            return new Tile(hae, tak.getGeoids(new double[] { north, north, south, south },
+                    new double[] { west, east, west, east }));
+        } catch (RemoteException e) {
+            throw new TerrainService.AtakGone(e);
+        }
     }
 
     private synchronized void put(long key, Tile tile) {
@@ -142,7 +141,7 @@ final class TileCache {
             bytes -= Tile.BYTES;
         bytes += Tile.BYTES;
         Iterator<Map.Entry<Long, Tile>> it = tiles.entrySet().iterator();
-        while (bytes > maxBytes && it.hasNext()) {
+        while (bytes > MAX_BYTES && it.hasNext()) {
             if (it.next().getKey() == key)
                 continue; // never the one just added
             it.remove();
@@ -154,9 +153,9 @@ final class TileCache {
         static final long BYTES = TILE * TILE * 4L + 64;
 
         final float[] hae;
-        final double gNW, gNE, gSW, gSE; // geoid at the corners
+        final float gNW, gNE, gSW, gSE; // geoid at the corners
 
-        Tile(float[] hae, double[] g) {
+        Tile(float[] hae, float[] g) {
             this.hae = hae;
             gNW = g[0];
             gNE = g[1];

@@ -12,9 +12,6 @@
     <string name="remote_address_default">10.0.0.5:9090</string>
     <string name="pref_services">Services</string>
     <string name="pref_local_summary">Off: use the remote service below</string>
-    <string name="pref_terrain">Terrain</string>
-    <string name="pref_tile_cache">Terrain tile cache</string>
-    <string name="pref_tile_cache_summary">On: heights from small tiles of ATAK\'s data kept in memory (fast for coverage). Off: every request goes straight to ATAK\'s getElevation, nothing cached</string>
     <string name="pref_tool_summary">Where the services run</string>
     <string name="examples">Examples</string>
     <string name="coverage_centre">Coverage map, transmitter at map centre (Longley-Rice over ATAK terrain)</string>

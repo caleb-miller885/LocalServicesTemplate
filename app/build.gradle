@@ -107,7 +107,7 @@ android {
 
     buildFeatures {
         buildConfig = true
-        aidl = true   // src/main/aidl: the equipment manager (equipment/) and the terrain link (com/example/localservices)
+        aidl = true   // src/main/aidl: the equipment manager (equipment/) and the terrain service (terrain/, com/example/localservices)
     }
 
     compileOptions {

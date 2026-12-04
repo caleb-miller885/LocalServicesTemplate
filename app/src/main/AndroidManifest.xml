@@ -24,6 +24,16 @@
            android:process=":equipment"
            android:exported="true" />
 
+       <!-- The TAK terrain service (terrain/TerrainService): elevation.proto's Elevation service on
+            ATAK's elevation data. Its own process, ":terrain" (and so its own heap, for the tile
+            cache). The local services app binds here (action com.example.localservices.TERRAIN);
+            ATAK's process binds too, to hand it ATAK's elevation (TakElevation). exported=true
+            for those two; it only answers them (see the service). -->
+       <service
+           android:name=".terrain.TerrainService"
+           android:process=":terrain"
+           android:exported="true" />
+
        <!-- This fictitious activity entry allow for ATAK 4.6.0.2 and newer to perform 
             plugin discovery  android devices.  If this is removed, the plugin will 
             not be able to be discovered or loaded.  -->

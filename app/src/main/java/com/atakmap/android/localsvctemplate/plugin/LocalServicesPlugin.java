@@ -15,8 +15,7 @@ import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageMap;
 import com.atakmap.android.localsvctemplate.plugin.equipment.EquipmentDialog;
 import com.atakmap.android.localsvctemplate.plugin.landing.LandingPane;
 import com.atakmap.android.localsvctemplate.plugin.terrain.TakElevation;
-import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainLink;
-import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainService;
+import com.example.elevation.TerrainServiceIPC;
 import com.atakmap.android.localsvctemplate.plugin.model.DetailsProvider;
 import com.atakmap.android.localsvctemplate.plugin.model.NodeDto;
 import com.atakmap.android.localsvctemplate.plugin.model.Registry;
@@ -116,15 +115,9 @@ public class LocalServicesPlugin implements IPlugin {
     // The current connection, and which address it is for ("local" or "host:port").
     private ManagedChannel channel;
     private String channelAddress;
-    // The TAK terrain service: the Elevation service on ATAK's data, running here in ATAK's
-    // process, and its link to the local services app. Up from onStart to onStop.
-    private TerrainService terrain;
-    private TerrainLink terrainLink;
-    // the tile cache switch (Tool Preferences), applied as soon as it changes
-    private final SharedPreferences.OnSharedPreferenceChangeListener terrainPrefs = (sp, key) -> {
-        if (LocalServicesPreferenceFragment.TILE_CACHE.equals(key) && terrain != null)
-            terrain.setTileCache(sp.getBoolean(key, true));
-    };
+    // ATAK's elevation, handed to the TAK terrain service (the plugin's ":terrain" process) and
+    // the way to it. Up from onStart to onStop.
+    private TakElevation tak;
 
     // The long calculation in progress, so Cancel can stop it (null when none is running).
     private ClientCallStreamObserver<?> running;
@@ -184,13 +177,10 @@ public class LocalServicesPlugin implements IPlugin {
         // run that ended without onStop (restart, crash)
         coverage = new CoverageMap(mv);
 
-        // The TAK terrain service, registered with the local services app now, not on first use:
-        // the app may call it any time, for any service that needs elevation.
-        terrain = new TerrainService(new TakElevation(),
-                settings().getBoolean(LocalServicesPreferenceFragment.TILE_CACHE, true));
-        settings().registerOnSharedPreferenceChangeListener(terrainPrefs);
-        terrainLink = new TerrainLink(mv.getContext(), terrain);
-        terrainLink.start();
+        // Hand ATAK's elevation to the TAK terrain service now, not on first use: the local
+        // services app may call it any time, for any service that needs elevation.
+        tak = new TakElevation(pluginContext, mv.getContext());
+        tak.start();
 
         // the plugin is starting, add the buttons to the toolbar
         if (uiService == null)
@@ -210,13 +200,11 @@ public class LocalServicesPlugin implements IPlugin {
     public void onStop() {
         ToolsPreferenceFragment.unregister(LocalServicesPreferenceFragment.KEY);
         // Closes the connections. For the local services this also lets Android stop the local
-        // services app (the terrain registration is one of its bindings).
+        // services app.
         cancelRunning();
-        if (terrainLink != null) {
-            settings().unregisterOnSharedPreferenceChangeListener(terrainPrefs);
-            terrainLink.stop();
-            terrainLink = null;
-            terrain = null;
+        if (tak != null) {
+            tak.stop();
+            tak = null;
         }
         if (channel != null) {
             channel.shutdownNow();
@@ -416,8 +404,8 @@ public class LocalServicesPlugin implements IPlugin {
 
     /**
      * Line of sight, self -> map centre (elevation.proto), from the TAK terrain service: on this
-     * device, from ATAK's elevation data, whatever the local/remote setting. It runs in this
-     * process, so it's called directly - off the UI thread, as it may wait on ATAK's data.
+     * device, from ATAK's elevation data, whatever the local/remote setting. Called straight over
+     * its Binder (TakElevation.terrain()), off the UI thread.
      */
     private void lineOfSight() {
         MapView mapView = MapView.getMapView();
@@ -435,7 +423,11 @@ public class LocalServicesPlugin implements IPlugin {
                 .build();
 
         show("line of sight self -> map centre...");
-        TerrainService service = terrain;
+        TerrainServiceIPC service = tak != null ? tak.terrain() : null;
+        if (service == null) {
+            show("line of sight -> the terrain service isn't connected yet");
+            return;
+        }
         new Thread(() -> {
             try {
                 LosResponse r = service.getLineOfSight(request);
