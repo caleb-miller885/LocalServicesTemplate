@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.example.elevation.TerrainIpc;
 import com.example.elevation.proto.BulkElevationRequest;
 import com.example.elevation.proto.BulkElevationResponse;
 import com.example.elevation.proto.BulkGeoidRequest;
@@ -19,8 +20,6 @@ import com.example.elevation.proto.LosResponse;
 import com.example.elevation.proto.ProfilePoint;
 import com.example.elevation.proto.ProfileRequest;
 import com.example.elevation.proto.ProfileResponse;
-import com.example.elevation.proto.StatsRequest;
-import com.example.elevation.proto.StatsResponse;
 
 import org.junit.After;
 import org.junit.Test;
@@ -35,23 +34,35 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 
-/** The Elevation service through a real (in-memory) gRPC server, with a fake ATAK behind it. */
+/**
+ * The terrain service as the local services app sees it: an Elevation stub, on an in-memory gRPC
+ * server hosting TerrainIpc.asGrpc(TerrainIpc.client(...)) - as LocalServiceHost does - whose
+ * transport hands the bytes straight to TerrainIpc.serve(terrainService) - as TerrainLink does,
+ * minus Binder. A fake ATAK behind it.
+ */
 public class TerrainServiceTest {
 
     private Server server;
     private ManagedChannel channel;
     private FakeAtak atak;
+    private TerrainService service;
     private ElevationGrpc.ElevationBlockingStub elevation;
 
     private void start(DoubleBinaryOperator ground) throws Exception {
-        start(new FakeAtak(ground), TerrainService.DEFAULT_CACHE_BYTES);
+        start(new FakeAtak(ground), TileCache.DEFAULT_MAX_BYTES);
     }
 
     private void start(FakeAtak fake, long cacheBytes) throws Exception {
+        start(fake, true, cacheBytes);
+    }
+
+    private void start(FakeAtak fake, boolean tileCache, long cacheBytes) throws Exception {
         atak = fake;
+        service = new TerrainService(atak, tileCache, cacheBytes);
+        TerrainIpc.Transport binder = (method, request) -> TerrainIpc.serve(service, method, request);
         String name = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(name)
-                .addService(new TerrainService(atak, cacheBytes)).build().start();
+                .addService(TerrainIpc.asGrpc(TerrainIpc.client(binder))).build().start();
         channel = InProcessChannelBuilder.forName(name).maxInboundMessageSize(32 << 20).build();
         elevation = ElevationGrpc.newBlockingStub(channel);
     }
@@ -206,7 +217,7 @@ public class TerrainServiceTest {
             assertEquals(Status.Code.INVALID_ARGUMENT, e.getStatus().getCode());
             assertTrue(e.getStatus().getDescription(), e.getStatus().getDescription().startsWith("requests[2].waypoints[1]"));
         }
-        assertEquals("nothing fetched for an invalid call", 0, atak.requests.size());
+        assertEquals("nothing fetched for an invalid call", 0, atak.calls());
     }
 
     // ---- GetLineOfSight / BulkLineOfSight -----------------------------------------------------
@@ -255,7 +266,7 @@ public class TerrainServiceTest {
     @Test
     public void losHeightReferences() throws Exception {
         start(new FakeAtak((lat, lon) -> lon >= 0.04 && lon <= 0.06 ? 150 : 100, (lat, lon) -> 30),
-                TerrainService.DEFAULT_CACHE_BYTES);
+                TileCache.DEFAULT_MAX_BYTES);
         LosRequest high = los().toBuilder().setFromHeightM(200).setToHeightM(200).build();
         // 200 m HAE clears the 150 m ridge; 200 m MSL is 230 m HAE; 200 m AGL is 300 m HAE
         LosResponse hae = elevation.getLineOfSight(high.toBuilder()
@@ -331,20 +342,11 @@ public class TerrainServiceTest {
         }
     }
 
-    @Test
-    public void tooManyTilesIsResourceExhausted() throws Exception {
-        start(FLAT);
-        BulkElevationRequest.Builder b = BulkElevationRequest.newBuilder();
-        for (int i = 0; i < 600; i++) // 0.5 deg apart: every point in its own ~0.14 deg tile
-            b.addPoints(at(0, -179 + i * 0.5));
-        assertStatus(Status.Code.RESOURCE_EXHAUSTED, () -> elevation.bulkElevation(b.build()));
-    }
-
     // ---- GetGeoid / BulkGeoid -----------------------------------------------------------------
 
     @Test
     public void geoid() throws Exception {
-        start(new FakeAtak(FLAT, (lat, lon) -> lat + lon / 10), TerrainService.DEFAULT_CACHE_BYTES);
+        start(new FakeAtak(FLAT, (lat, lon) -> lat + lon / 10), TileCache.DEFAULT_MAX_BYTES);
         assertEquals(-35 - 13.5, elevation.getGeoid(GeoidRequest.newBuilder().setPoint(at(-35, -135)).build())
                 .getGeoidM(), 1e-4);
         assertEquals(3, elevation.bulkGeoid(BulkGeoidRequest.newBuilder()
@@ -352,7 +354,7 @@ public class TerrainServiceTest {
                 .getResponses(2).getGeoidM(), 1e-5);
         assertStatus(Status.Code.INVALID_ARGUMENT, () -> elevation.bulkGeoid(BulkGeoidRequest.newBuilder()
                 .addPoints(at(1, 0)).addPoints(at(-91, 0)).build()));
-        assertEquals(0, atak.fetchesOf(Grid.ELEVATION));
+        assertEquals(0, atak.grids.size());
     }
 
     // ---- the grid, caching, stats ---------------------------------------------------------------
@@ -361,8 +363,7 @@ public class TerrainServiceTest {
     public void tilesAreOneArcsecondOnDtedPosts() throws Exception {
         start(FLAT);
         elevation.bulkElevation(BulkElevationRequest.newBuilder().addPoints(at(35.5, 138.5)).build());
-        Grid g = atak.requests.stream().filter(r -> r.kind == Grid.ELEVATION)
-                .findFirst().get();
+        FakeAtak.Grid g = atak.grids.get(0);
         assertEquals(TileCache.TILE, g.rows);
         assertEquals(TileCache.TILE, g.cols);
         assertEquals((TileCache.TILE - 1) / 3600.0, g.north - g.south, 1e-12); // 1" posts
@@ -374,38 +375,15 @@ public class TerrainServiceTest {
     }
 
     @Test
-    public void secondCallIsServedFromCacheAndStatsSayso() throws Exception {
+    public void secondCallIsServedFromCache() throws Exception {
         start(SLOPE);
         ProfileRequest p = path(100, at(0, 0), at(0.05, 0.05));
         elevation.getProfile(p);
-        long fetched = atak.requests.size();
-        assertTrue(fetched >= 2); // at least one elevation tile and one geoid tile
+        long fetched = atak.grids.size();
+        assertTrue(fetched >= 2); // ~6 km diagonal: crosses tiles of ~3.9 km
         elevation.getProfile(p);
-        assertEquals("no new fetches", fetched, atak.requests.size());
+        assertEquals("no new fetches", fetched, atak.grids.size());
 
-        StatsResponse s = elevation.getStats(StatsRequest.getDefaultInstance());
-        assertTrue(s.getProviderAttached());
-        assertEquals(fetched, s.getFetches());
-        assertEquals(fetched, s.getMisses());
-        assertEquals(fetched, s.getHits());
-        assertEquals(1, s.getLevelsCount());
-        assertEquals(1, s.getLevels(0).getSpacingArcsec(), 0);
-        assertEquals(s.getLevels(0).getTiles() * (long) TileCache.TILE * TileCache.TILE, s.getLevels(0).getPosts());
-        assertEquals(0, s.getLevels(0).getNoDataPosts());
-        assertEquals(1, s.getGeoidTiles());
-        assertTrue(s.getCacheBytes() > 0);
-    }
-
-    @Test
-    public void cacheEvictsLeastRecentlyUsed() throws Exception {
-        // room for about two elevation tiles plus the geoid tile
-        start(new FakeAtak(FLAT), 2L * TileCache.TILE * TileCache.TILE * 4 + 64 * 64 * 4 + 200);
-        double tileDeg = (TileCache.TILE - 1) / 3600.0;
-        for (int i = 0; i < 4; i++)
-            elevation.bulkElevation(BulkElevationRequest.newBuilder().addPoints(at(0.001, (i + 0.5) * tileDeg)).build());
-        StatsResponse s = elevation.getStats(StatsRequest.getDefaultInstance());
-        assertTrue(s.getEvictions() >= 2);
-        assertTrue(s.getCacheBytes() <= s.getCacheMaxBytes());
     }
 
     /**
@@ -416,7 +394,7 @@ public class TerrainServiceTest {
     public void manyWorkersAtOnceShareFills() throws Exception {
         FakeAtak slow = new FakeAtak(SLOPE);
         slow.delayMs = 150;
-        start(slow, TerrainService.DEFAULT_CACHE_BYTES);
+        start(slow, TileCache.DEFAULT_MAX_BYTES);
         int threads = 32, perThread = 25;
         java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
         java.util.List<java.util.concurrent.Future<ProfileResponse>> calls = new java.util.ArrayList<>();
@@ -434,20 +412,70 @@ public class TerrainServiceTest {
             assertEquals(100 + 1000 * last.getLat(), last.getHaeM(), 0.01);
         }
         pool.shutdown();
-        long elevationFetches = slow.fetchesOf(Grid.ELEVATION);
-        long distinct = slow.requests.stream().filter(g -> g.kind == Grid.ELEVATION)
-                .map(g -> g.north + "," + g.west).distinct().count();
-        assertEquals("each tile fetched once", distinct, elevationFetches);
-        assertTrue(elevationFetches <= 9); // ~20 km spans at most 3 x 3 tiles of ~15.8 km
-        assertEquals(1, slow.fetchesOf(Grid.GEOID));
+        long fetches = slow.grids.size();
+        long distinct = slow.grids.stream().map(g -> g.north + "," + g.west).distinct().count();
+        assertEquals("each tile fetched once", distinct, fetches);
+        assertTrue(fetches <= 49); // ~20 km spans at most 7 x 7 tiles of ~3.9 km
+    }
+
+    /** Small tiles: ATAK's process has a ~256 MB heap shared with all of ATAK. */
+    @Test
+    public void tilesAreSmallAndTheCacheIsCapped() {
+        assertTrue(TileCache.TILE * TileCache.TILE * 4 <= 64 * 1024);
+        assertTrue(TileCache.DEFAULT_MAX_BYTES <= 32L * 1024 * 1024);
     }
 
     @Test
-    public void noAtakIsUnavailable() throws Exception {
+    public void atakFailingIsInternalAcrossTheLink() throws Exception {
         FakeAtak fake = new FakeAtak(FLAT);
-        fake.attached = false;
-        start(fake, TerrainService.DEFAULT_CACHE_BYTES);
-        assertStatus(Status.Code.UNAVAILABLE, () -> elevation.getLineOfSight(los()));
-        assertFalse(elevation.getStats(StatsRequest.getDefaultInstance()).getProviderAttached());
+        fake.broken = true;
+        start(fake, TileCache.DEFAULT_MAX_BYTES);
+        assertStatus(Status.Code.INTERNAL, () -> elevation.getLineOfSight(los()));
+        fake.broken = false;
+        assertEquals(LosResponse.Result.VISIBLE, elevation.getLineOfSight(los()).getResult());
+    }
+
+    // ---- tile cache off: straight to ATAK ------------------------------------------------------
+
+    @Test
+    public void cacheOffGoesStraightToAtakOneCallPerProfile() throws Exception {
+        start(new FakeAtak(SLOPE), false, TileCache.DEFAULT_MAX_BYTES);
+        ProfileResponse r = elevation.getProfile(path(50, at(0, 0), at(0.05, 0.05)));
+        assertEquals(50, r.getPointsCount());
+        for (ProfilePoint p : r.getPointsList()) {
+            assertEquals(100 + 1000 * p.getLat(), p.getHaeM(), 1e-9);
+            assertEquals(p.getHaeM() - 20, p.getMslM(), 1e-9);
+        }
+        assertEquals(0, atak.grids.size());
+        assertEquals(1, atak.pointCalls.get());
+
+        elevation.bulkProfile(BulkProfileRequest.newBuilder()
+                .addRequests(path(10, at(0, 0), at(0.01, 0)))
+                .addRequests(path(10, at(0, 0), at(0, 0.01))).build()).forEachRemaining(x -> { });
+        assertEquals("one getElevation per profile", 3, atak.pointCalls.get());
+        assertEquals(0, atak.grids.size());
+    }
+
+    @Test
+    public void cacheOnAndOffGiveTheSameAnswers() throws Exception {
+        DoubleBinaryOperator hills = (lat, lon) -> 300 + 80 * Math.sin(lat * 900) * Math.cos(lon * 700);
+        start(new FakeAtak(hills, (lat, lon) -> 30 + lat), true, TileCache.DEFAULT_MAX_BYTES);
+        LosRequest los = los().toBuilder().setFromHeightM(2).setToHeightM(2).build();
+        ProfileRequest p = path(400, at(0.01, 0.02), at(0.06, 0.08));
+        LosResponse losCached = elevation.getLineOfSight(los);
+        ProfileResponse cached = elevation.getProfile(p);
+
+        service.setTileCache(false);   // the preference switch, at run time
+        LosResponse losDirect = elevation.getLineOfSight(los);
+        ProfileResponse direct = elevation.getProfile(p);
+        assertEquals(losCached.getResult(), losDirect.getResult());
+        assertEquals(losCached.getSamples(), losDirect.getSamples());
+        for (int i = 0; i < 400; i++) {
+            // the cache interpolates between 1" posts; the fake ATAK is exact: close, not equal
+            assertEquals(direct.getPoints(i).getHaeM(), cached.getPoints(i).getHaeM(), 1.0);
+            assertEquals(direct.getPoints(i).getMslM(), cached.getPoints(i).getMslM(), 1.0);
+            assertEquals(direct.getPoints(i).getDistanceM(), cached.getPoints(i).getDistanceM(), 0);
+        }
+        assertFalse(service.tileCache());
     }
 }

@@ -1,41 +1,148 @@
 package com.example.localservices;
 
-import android.content.Context;
+import android.os.Binder;
+import android.os.RemoteException;
+import android.os.SharedMemory;
+import android.system.ErrnoException;
+import android.util.Log;
 
-import io.grpc.ManagedChannel;
-import io.grpc.binder.AndroidComponentAddress;
-import io.grpc.binder.BinderChannelBuilder;
+import com.example.elevation.TerrainIpc;
+
+import java.nio.ByteBuffer;
+import java.util.concurrent.TimeUnit;
+
+import io.grpc.Status;
+import io.grpc.StatusException;
 
 /**
- * The channel to the TAK terrain service: the Elevation gRPC service (elevation.proto) that the
- * ATAK plugin runs on this device, backed by ATAK's elevation data. It stands in for the remote
- * elevation microservice, so services that take an Elevation client get one on this channel
- * instead of a network one, and work unchanged:
+ * This app's end of the TAK terrain service: the terrain service runs inside ATAK (the plugin),
+ * binds here with ACTION_TERRAIN and registers itself through ITerrainHost; calls then go to it
+ * over ITerrainServiceIPC. As a {@link TerrainIpc.Transport}, so LocalServiceHost can wrap it:
  *
- *   ManagedChannel terrain = TakTerrain.channel(context);
- *   new PropagationService(ElevationGrpc.newBlockingStub(terrain), ...);
+ *   TerrainServiceIPC terrain = TerrainIpc.client(takTerrain);   // typed calls
+ *   TerrainIpc.asGrpc(terrain)                                    // the Elevation gRPC service
  *
- * Nothing connects until the first call. That call starts the terrain service if it isn't
- * running; while ATAK (with the plugin) isn't running, Elevation calls fail with UNAVAILABLE.
+ * One registration at a time: a new one (ATAK restarted) replaces the old. While ATAK isn't
+ * registered, calls wait up to ATTACH_WAIT_MS for it, then fail with UNAVAILABLE.
  */
-final class TakTerrain {
-    /** The plugin's package (CIV/MIL builds; other flavours add a suffix) and its service. */
-    static final String PLUGIN_PACKAGE = "com.atakmap.android.localsvctemplate.plugin";
-    static final String TERRAIN_SERVICE = PLUGIN_PACKAGE + ".terrain.TerrainServiceHost";
+final class TakTerrain implements TerrainIpc.Transport {
+    private static final String TAG = "TakTerrain";
 
-    /** Matches the plugin's channels: bulk replies can be several MB. */
-    private static final int MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
+    /** The action the plugin binds LocalServiceHost with to register its terrain service. */
+    static final String ACTION_TERRAIN = "com.example.localservices.TERRAIN";
+    static final long ATTACH_WAIT_MS = 5_000;
 
-    private TakTerrain() {
+    private final AllowPackages atak;
+    private final Object lock = new Object();
+    private ITerrainServiceIPC current; // guarded by lock
+
+    final ITerrainHost.Stub host = new ITerrainHost.Stub() {
+        @Override
+        public void registerTerrain(ITerrainServiceIPC terrain) {
+            // the plugin's code runs in ATAK's process, so the caller is ATAK
+            if (!atak.checkAuthorization(Binder.getCallingUid()).isOk())
+                throw new SecurityException("only ATAK may provide terrain");
+            try {
+                terrain.asBinder().linkToDeath(() -> detach(terrain), 0);
+            } catch (RemoteException e) {
+                return; // already dead
+            }
+            synchronized (lock) {
+                current = terrain;
+                lock.notifyAll();
+            }
+            Log.i(TAG, "ATAK's terrain service registered");
+        }
+    };
+
+    TakTerrain(AllowPackages atak) {
+        this.atak = atak;
     }
 
-    static ManagedChannel channel(Context context) {
-        return BinderChannelBuilder
-                .forAddress(AndroidComponentAddress.forRemoteComponent(PLUGIN_PACKAGE, TERRAIN_SERVICE), context)
-                // only the real plugin: by package name. For production also pin its signing
-                // certificate (SecurityPolicies.hasSignatureSha256Hash).
-                .securityPolicy(new AllowPackages(context, PLUGIN_PACKAGE))
-                .maxInboundMessageSize(MAX_MESSAGE_BYTES)
-                .build();
+    private void detach(ITerrainServiceIPC terrain) {
+        synchronized (lock) {
+            if (current == terrain)
+                current = null;
+        }
+        Log.i(TAG, "ATAK's terrain service went away");
+    }
+
+    @Override
+    public byte[] call(String method, byte[] request) throws StatusException {
+        ITerrainServiceIPC terrain = await();
+        if (terrain == null)
+            throw Status.UNAVAILABLE.withDescription("no terrain: ATAK with the plugin is not running")
+                    .asException();
+        SharedMemory in = Shm.write(request);
+        try {
+            SharedMemory reply = terrain.call(method, in);
+            try {
+                return Shm.read(reply);
+            } finally {
+                reply.close();
+            }
+        } catch (RemoteException e) { // ATAK's process went away mid-call
+            throw Status.UNAVAILABLE.withDescription("ATAK went away").withCause(e).asException();
+        } finally {
+            in.close();
+        }
+    }
+
+    private ITerrainServiceIPC await() throws StatusException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ATTACH_WAIT_MS);
+        synchronized (lock) {
+            try {
+                long left;
+                while (current == null
+                        && (left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())) > 0)
+                    lock.wait(left);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw Status.CANCELLED.withDescription("interrupted").asException();
+            }
+            return current;
+        }
+    }
+
+    /**
+     * Bytes in shared memory, as an int length then the bytes: replies can be several MB, past
+     * Binder's 1 MB transaction limit. The plugin's TerrainLink has the same two methods.
+     */
+    static final class Shm {
+        private Shm() {
+        }
+
+        static SharedMemory write(byte[] data) throws StatusException {
+            try {
+                SharedMemory mem = SharedMemory.create("terrain-ipc", 4 + data.length);
+                ByteBuffer b = mem.mapReadWrite();
+                try {
+                    b.putInt(data.length).put(data);
+                } finally {
+                    SharedMemory.unmap(b);
+                }
+                return mem;
+            } catch (ErrnoException e) {
+                throw Status.RESOURCE_EXHAUSTED.withDescription("no shared memory: " + e).asException();
+            }
+        }
+
+        static byte[] read(SharedMemory mem) throws StatusException {
+            try {
+                ByteBuffer b = mem.mapReadOnly();
+                try {
+                    int n = b.getInt();
+                    if (n < 0 || n > b.remaining())
+                        throw Status.INTERNAL.withDescription("bad terrain reply length " + n).asException();
+                    byte[] out = new byte[n];
+                    b.get(out);
+                    return out;
+                } finally {
+                    SharedMemory.unmap(b);
+                }
+            } catch (ErrnoException e) {
+                throw Status.INTERNAL.withDescription("couldn't read the terrain reply: " + e).asException();
+            }
+        }
     }
 }

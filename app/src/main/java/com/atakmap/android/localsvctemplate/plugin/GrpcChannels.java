@@ -5,7 +5,6 @@ import android.os.Handler;
 import android.os.Looper;
 
 import com.atakmap.android.localsvctemplate.plugin.localsvc.AllowPackages;
-import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainServiceHost;
 
 import java.util.concurrent.Executor;
 
@@ -55,24 +54,6 @@ public final class GrpcChannels {
                 // only talk to the real services app. By package name; for production also pin
                 // its signing certificate (SecurityPolicies.hasSignatureSha256Hash) - README.md 2.4
                 .securityPolicy(new AllowPackages(atakContext, SERVICES_PACKAGE))
-                .maxInboundMessageSize(MAX_MESSAGE_BYTES)
-                .executor(UI_THREAD)
-                .build();
-    }
-
-    /**
-     * The TAK terrain service (terrain/TerrainServiceHost, this plugin's ":terrain" process): the
-     * Elevation service backed by ATAK's data, and the terrain link that feeds it. Starts it on
-     * first use.
-     *
-     * @param pluginContext the plugin's context, for its package name
-     * @param atakContext   ATAK's context: the binding is ATAK's (as for local())
-     */
-    public static ManagedChannel terrain(Context pluginContext, Context atakContext) {
-        return BinderChannelBuilder
-                .forAddress(AndroidComponentAddress.forRemoteComponent(pluginContext.getPackageName(),
-                        TerrainServiceHost.class.getName()), atakContext)
-                .securityPolicy(new AllowPackages(atakContext, pluginContext.getPackageName()))
                 .maxInboundMessageSize(MAX_MESSAGE_BYTES)
                 .executor(UI_THREAD)
                 .build();

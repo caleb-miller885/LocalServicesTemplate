@@ -1,8 +1,8 @@
 // Elevation: terrain heights, profiles, line of sight and geoid heights.
 //
-// On the device this is the ATAK plugin's TAK terrain service: the data is ATAK's (its loaded
-// DTED, SRTM, lidar ...), cached in tiles in the plugin. Every rpc fails with UNAVAILABLE while
-// ATAK isn't attached.
+// On the device this is the ATAK plugin's TAK terrain service, running inside ATAK on ATAK's
+// data (its loaded DTED, SRTM, lidar ...); the local services app reaches it over Binder
+// (TerrainServiceIPC). Every rpc fails with UNAVAILABLE while ATAK isn't running.
 //
 // Conventions:
 //  - Coordinates are WGS84 degrees: latitude -90..90, longitude -180..180. Anything else (or
@@ -48,9 +48,6 @@ service Elevation {
 
   // One GeoidResponse per point, in the same order, in one message.
   rpc BulkGeoid (BulkGeoidRequest) returns (BulkGeoidResponse);
-
-  // Runtime metrics: the terrain link, the data loaded into the cache, cache performance.
-  rpc GetStats (StatsRequest) returns (StatsResponse);
 }
 
 message LatLon {
@@ -178,39 +175,4 @@ message BulkGeoidRequest {
 
 message BulkGeoidResponse {
   repeated GeoidResponse responses = 1;
-}
-
-// ---- GetStats --------------------------------------------------------------------------------
-
-message StatsRequest {}
-
-message StatsResponse {
-  // The terrain link (ATAK).
-  bool provider_attached = 1;
-  int64 provider_attach_count = 2;    // attaches since the services started
-
-  // The data loaded: cached grids.
-  repeated LevelStats levels = 3;     // the elevation grid (one entry once any tile is cached)
-  int32 geoid_tiles = 4;
-  int64 cache_bytes = 5;
-  int64 cache_max_bytes = 6;
-
-  // Cache performance (tile lookups).
-  int64 hits = 7;
-  int64 misses = 8;
-  int64 evictions = 9;
-  int64 fetches = 10;                 // grids fetched from ATAK
-  int64 fetch_failures = 11;
-  double fetch_ms_mean = 12;
-  double fetch_ms_max = 13;
-
-  int64 uptime_ms = 14;
-}
-
-message LevelStats {
-  double spacing_arcsec = 1;          // 1
-  double spacing_m = 2;               // at the equator
-  int32 tiles = 3;
-  int64 posts = 4;
-  int64 no_data_posts = 5;            // posts ATAK had no elevation for
 }

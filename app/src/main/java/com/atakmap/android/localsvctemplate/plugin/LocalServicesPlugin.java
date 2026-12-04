@@ -3,6 +3,7 @@ package com.atakmap.android.localsvctemplate.plugin;
 
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.view.View;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -13,7 +14,9 @@ import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageDialog;
 import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageMap;
 import com.atakmap.android.localsvctemplate.plugin.equipment.EquipmentDialog;
 import com.atakmap.android.localsvctemplate.plugin.landing.LandingPane;
-import com.atakmap.android.localsvctemplate.plugin.terrain.TakElevationProvider;
+import com.atakmap.android.localsvctemplate.plugin.terrain.TakElevation;
+import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainLink;
+import com.atakmap.android.localsvctemplate.plugin.terrain.TerrainService;
 import com.atakmap.android.localsvctemplate.plugin.model.DetailsProvider;
 import com.atakmap.android.localsvctemplate.plugin.model.NodeDto;
 import com.atakmap.android.localsvctemplate.plugin.model.Registry;
@@ -32,7 +35,6 @@ import com.atakmap.app.SettingsActivity;
 import com.atakmap.app.preferences.ToolsPreferenceFragment;
 import com.atakmap.coremap.maps.coords.GeoBounds;
 import com.atakmap.coremap.maps.coords.GeoPoint;
-import com.example.elevation.proto.ElevationGrpc;
 import com.example.elevation.proto.LosRequest;
 import com.example.elevation.proto.LosResponse;
 import com.example.propagation.proto.CoverageRequest;
@@ -114,10 +116,15 @@ public class LocalServicesPlugin implements IPlugin {
     // The current connection, and which address it is for ("local" or "host:port").
     private ManagedChannel channel;
     private String channelAddress;
-    // The TAK terrain service (":terrain" process): the Elevation service backed by ATAK's
-    // data, for the local services app and the plugin. Up from onStart to onStop.
-    private ManagedChannel terrainChannel;
-    private TakElevationProvider terrain;   // feeds it ATAK's heights
+    // The TAK terrain service: the Elevation service on ATAK's data, running here in ATAK's
+    // process, and its link to the local services app. Up from onStart to onStop.
+    private TerrainService terrain;
+    private TerrainLink terrainLink;
+    // the tile cache switch (Tool Preferences), applied as soon as it changes
+    private final SharedPreferences.OnSharedPreferenceChangeListener terrainPrefs = (sp, key) -> {
+        if (LocalServicesPreferenceFragment.TILE_CACHE.equals(key) && terrain != null)
+            terrain.setTileCache(sp.getBoolean(key, true));
+    };
 
     // The long calculation in progress, so Cancel can stop it (null when none is running).
     private ClientCallStreamObserver<?> running;
@@ -177,11 +184,13 @@ public class LocalServicesPlugin implements IPlugin {
         // run that ended without onStop (restart, crash)
         coverage = new CoverageMap(mv);
 
-        // The TAK terrain service, and ATAK's heights into it. Started now, not on first use: the
-        // local services app may call it any time, for any service that needs elevation.
-        terrainChannel = GrpcChannels.terrain(pluginContext, mv.getContext());
-        terrain = new TakElevationProvider(pluginContext, mv.getContext());
-        terrain.start();
+        // The TAK terrain service, registered with the local services app now, not on first use:
+        // the app may call it any time, for any service that needs elevation.
+        terrain = new TerrainService(new TakElevation(),
+                settings().getBoolean(LocalServicesPreferenceFragment.TILE_CACHE, true));
+        settings().registerOnSharedPreferenceChangeListener(terrainPrefs);
+        terrainLink = new TerrainLink(mv.getContext(), terrain);
+        terrainLink.start();
 
         // the plugin is starting, add the buttons to the toolbar
         if (uiService == null)
@@ -201,15 +210,13 @@ public class LocalServicesPlugin implements IPlugin {
     public void onStop() {
         ToolsPreferenceFragment.unregister(LocalServicesPreferenceFragment.KEY);
         // Closes the connections. For the local services this also lets Android stop the local
-        // services app, and the terrain service once nothing else is bound to it.
+        // services app (the terrain registration is one of its bindings).
         cancelRunning();
-        if (terrain != null) {
-            terrain.stop();
+        if (terrainLink != null) {
+            settings().unregisterOnSharedPreferenceChangeListener(terrainPrefs);
+            terrainLink.stop();
+            terrainLink = null;
             terrain = null;
-        }
-        if (terrainChannel != null) {
-            terrainChannel.shutdownNow();
-            terrainChannel = null;
         }
         if (channel != null) {
             channel.shutdownNow();
@@ -368,11 +375,20 @@ public class LocalServicesPlugin implements IPlugin {
      * The connection to the services: on this device, or the remote server. It's reused until
      * the address changes, and one channel carries every service on that server.
      */
+    /**
+     * The plugin's settings (Tool Preferences). ATAK inflates a plugin's preference screen with
+     * the plugin's context, so they're saved in the plugin context's default SharedPreferences -
+     * not ATAK's (AtakPreferences never sees them).
+     */
+    private SharedPreferences settings() {
+        return android.preference.PreferenceManager.getDefaultSharedPreferences(pluginContext);
+    }
+
     private ManagedChannel channel() {
         // from the plugin's settings (LocalServicesPreferenceFragment), read on every call
-        AtakPreferences prefs = AtakPreferences.getInstance(MapView.getMapView().getContext());
-        String address = prefs.get(LocalServicesPreferenceFragment.LOCAL, true) ? "local"
-                : prefs.get(LocalServicesPreferenceFragment.REMOTE,
+        SharedPreferences prefs = settings();
+        String address = prefs.getBoolean(LocalServicesPreferenceFragment.LOCAL, true) ? "local"
+                : prefs.getString(LocalServicesPreferenceFragment.REMOTE,
                         pluginContext.getString(R.string.remote_address_default)).trim();
         if (!address.equals(channelAddress)) {
             cancelRunning();
@@ -400,8 +416,8 @@ public class LocalServicesPlugin implements IPlugin {
 
     /**
      * Line of sight, self -> map centre (elevation.proto), from the TAK terrain service: on this
-     * device, from ATAK's elevation data, whatever the local/remote setting. The local services
-     * app's services call the same service the same way.
+     * device, from ATAK's elevation data, whatever the local/remote setting. It runs in this
+     * process, so it's called directly - off the UI thread, as it may wait on ATAK's data.
      */
     private void lineOfSight() {
         MapView mapView = MapView.getMapView();
@@ -419,39 +435,33 @@ public class LocalServicesPlugin implements IPlugin {
                 .build();
 
         show("line of sight self -> map centre...");
-        ElevationGrpc.newStub(terrainChannel).withWaitForReady().withDeadlineAfter(20, TimeUnit.SECONDS)
-                .getLineOfSight(request, new StreamObserver<LosResponse>() {
-                    @Override
-                    public void onNext(LosResponse r) {
-                        String text;
-                        switch (r.getResult()) {
-                            case VISIBLE:
-                                text = String.format(Locale.US,
-                                        "line of sight -> clear over %.0f m (lowest %.1f m above ground)",
-                                        r.getDistanceM(), r.getMinClearanceM());
-                                break;
-                            case BLOCKED:
-                                text = String.format(Locale.US, "line of sight -> blocked %.0f m along %.0f m",
-                                        r.getIntersectionDistanceM(), r.getDistanceM());
-                                break;
-                            default:
-                                text = "line of sight -> no elevation data at one end";
-                        }
-                        if (r.getNoDataCount() > 0)
-                            text += String.format(Locale.US, " (%d of %d samples had no elevation data)",
-                                    r.getNoDataCount(), r.getSamples());
-                        show(text);
-                    }
-
-                    @Override
-                    public void onError(Throwable t) {
-                        showError("line of sight", t);
-                    }
-
-                    @Override
-                    public void onCompleted() {
-                    }
-                });
+        TerrainService service = terrain;
+        new Thread(() -> {
+            try {
+                LosResponse r = service.getLineOfSight(request);
+                String text;
+                switch (r.getResult()) {
+                    case VISIBLE:
+                        text = String.format(Locale.US,
+                                "line of sight -> clear over %.0f m (lowest %.1f m above ground)",
+                                r.getDistanceM(), r.getMinClearanceM());
+                        break;
+                    case BLOCKED:
+                        text = String.format(Locale.US, "line of sight -> blocked %.0f m along %.0f m",
+                                r.getIntersectionDistanceM(), r.getDistanceM());
+                        break;
+                    default:
+                        text = "line of sight -> no elevation data at one end";
+                }
+                if (r.getNoDataCount() > 0)
+                    text += String.format(Locale.US, " (%d of %d samples had no elevation data)",
+                            r.getNoDataCount(), r.getSamples());
+                String shown = text;
+                mapView.post(() -> show(shown));
+            } catch (Exception e) {
+                mapView.post(() -> showError("line of sight", e));
+            }
+        }, "line-of-sight").start();
     }
 
     /**

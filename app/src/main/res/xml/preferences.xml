@@ -21,4 +21,13 @@
             android:title="@string/remote_address_label"
             android:summary="@string/remote_address_hint" />
     </PreferenceCategory>
+
+    <PreferenceCategory android:title="@string/pref_terrain">
+
+        <com.atakmap.android.gui.PanCheckBoxPreference
+            android:key="localsvc_terrain_tile_cache"
+            android:defaultValue="true"
+            android:title="@string/pref_tile_cache"
+            android:summary="@string/pref_tile_cache_summary" />
+    </PreferenceCategory>
 </PreferenceScreen>

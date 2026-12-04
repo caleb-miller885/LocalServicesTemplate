@@ -10,7 +10,7 @@ android {
         // The plugin binds to this package and class name (GrpcChannels.SERVICES_PACKAGE): if
         // you change it, change it there too.
         applicationId 'com.example.localservices'
-        minSdk 24       // grpc-binder needs Android 7.0+
+        minSdk 27       // grpc-binder needs 24+; the terrain link's SharedMemory needs 27+
         targetSdk 34
         versionCode 1
         versionName '1.0'
@@ -34,6 +34,10 @@ android {
         }
     }
 
+    buildFeatures {
+        aidl true   // src/main/aidl: the terrain link with the plugin (TakTerrain)
+    }
+
     packaging {
         resources {
             excludes += ['META-INF/INDEX.LIST', 'META-INF/io.netty.versions.properties']
@@ -43,7 +47,9 @@ android {
 
 dependencies {
     // The service implementations (and through them, services-proto). From ../services, source.
-    implementation 'com.example:services-impl:3.0.0'
+    implementation 'com.example:services-impl:3.1.0'
     // The gRPC server end of Binder.
     implementation 'io.grpc:grpc-binder:1.84.0'
+    // Hosts the plugin's terrain service as the Elevation gRPC service, inside this app.
+    implementation 'io.grpc:grpc-inprocess:1.84.0'
 }

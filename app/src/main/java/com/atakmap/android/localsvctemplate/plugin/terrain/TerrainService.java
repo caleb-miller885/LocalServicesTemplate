@@ -1,5 +1,6 @@
 package com.atakmap.android.localsvctemplate.plugin.terrain;
 
+import com.example.elevation.TerrainServiceIPC;
 import com.example.elevation.proto.BulkElevationRequest;
 import com.example.elevation.proto.BulkElevationResponse;
 import com.example.elevation.proto.BulkGeoidRequest;
@@ -7,7 +8,6 @@ import com.example.elevation.proto.BulkGeoidResponse;
 import com.example.elevation.proto.BulkLosRequest;
 import com.example.elevation.proto.BulkLosResponse;
 import com.example.elevation.proto.BulkProfileRequest;
-import com.example.elevation.proto.ElevationGrpc;
 import com.example.elevation.proto.ElevationResponse;
 import com.example.elevation.proto.GeoidRequest;
 import com.example.elevation.proto.GeoidResponse;
@@ -17,30 +17,29 @@ import com.example.elevation.proto.LosResponse;
 import com.example.elevation.proto.ProfilePoint;
 import com.example.elevation.proto.ProfileRequest;
 import com.example.elevation.proto.ProfileResponse;
-import com.example.elevation.proto.StatsRequest;
-import com.example.elevation.proto.StatsResponse;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
-import io.grpc.Context;
-import io.grpc.Deadline;
-import io.grpc.Status;
 import io.grpc.StatusException;
-import io.grpc.stub.ServerCallStreamObserver;
-import io.grpc.stub.StreamObserver;
 
 /**
- * elevation.proto's Elevation service: heights, profiles, line of sight and geoid heights, from
- * a {@link TerrainSource} (on the device: ATAK, over the terrain link) through a tile cache.
+ * The TAK terrain service: elevation.proto's Elevation service (as {@link TerrainServiceIPC}),
+ * running inside ATAK's process on ATAK's elevation data. The local services app calls it over
+ * Binder (TerrainLink); the plugin can call it directly (off the UI thread).
  *
- * Every rpc checks its whole request first (INVALID_ARGUMENT, naming the bad item), then fetches
- * whatever tiles it needs in one go, then computes. Calls run on gRPC's worker threads and may
- * block on fetches; they honour the client's deadline (default 30 s).
+ * Every height comes from one place, {@link #heights}:
+ *  - tile cache on (the default): sampled from {@link TileCache}'s tiles;
+ *  - tile cache off: straight from ATAK's getElevation, one call per request, no cache at all.
+ * Profiles are sampled once at the points asked for (the waypoints, or max_points along the
+ * path) and those heights are what's returned - nothing is resampled or re-interpolated after.
+ * Line of sight is a profile from `from` to `to`, a point every ~30 m (the grid), then geometry.
+ *
+ * Every call checks its whole request first (INVALID_ARGUMENT, naming the bad item), then
+ * computes on the calling thread.
  */
-public final class TerrainService extends ElevationGrpc.ElevationImplBase {
-
-    public static final long DEFAULT_CACHE_BYTES = 64L * 1024 * 1024;
+public final class TerrainService implements TerrainServiceIPC {
 
     static final int MAX_PROFILE_WAYPOINTS = 100_000;
     static final int MAX_PROFILE_POINTS = 100_000;
@@ -48,160 +47,151 @@ public final class TerrainService extends ElevationGrpc.ElevationImplBase {
     static final int MAX_BULK_POINTS = 100_000;
     static final int MAX_BULK_LOS = 10_000;
     static final int MAX_LOS_SAMPLES = 100_000;
-    private static final long DEFAULT_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30);
 
-    private final TerrainSource source;
-    private final TileCache cache;
-    private final long started = System.nanoTime();
+    private final TakElevation tak;
+    private final long cacheBytes;
+    private volatile TileCache cache; // null: tile cache off
 
-    public TerrainService(TerrainSource source) {
-        this(source, DEFAULT_CACHE_BYTES);
+    public TerrainService(TakElevation tak, boolean tileCache) {
+        this(tak, tileCache, TileCache.DEFAULT_MAX_BYTES);
     }
 
-    public TerrainService(TerrainSource source, long cacheBytes) {
-        this.source = source;
-        this.cache = new TileCache(source, cacheBytes);
+    public TerrainService(TakElevation tak, boolean tileCache, long cacheBytes) {
+        this.tak = tak;
+        this.cacheBytes = cacheBytes;
+        setTileCache(tileCache);
     }
 
-    // ---- rpcs -------------------------------------------------------------------------------
+    /** On: heights from cached tiles. Off: straight from ATAK, and the tiles are let go. */
+    public synchronized void setTileCache(boolean on) {
+        if (!on)
+            cache = null;
+        else if (cache == null)
+            cache = new TileCache(tak, cacheBytes);
+    }
 
-    @Override
-    public void getProfile(ProfileRequest request, StreamObserver<ProfileResponse> reply) {
-        try {
-            checkProfile(request, "");
-            reply.onNext(profile(request, deadline()));
-            reply.onCompleted();
-        } catch (StatusException e) {
-            reply.onError(e);
+    public boolean tileCache() {
+        return cache != null;
+    }
+
+    // ---- heights: the one place they come from ------------------------------------------------
+
+    /** HAE (NaN = no data) and geoid height at each point. */
+    private void heights(double[] lat, double[] lon, double[] hae, double[] geoid) {
+        TileCache c = cache;
+        if (c != null) {
+            c.sample(lat, lon, hae, geoid);
+            return;
+        }
+        double[] h = tak.points(lat, lon);
+        System.arraycopy(h, 0, hae, 0, hae.length);
+        for (int i = 0; i < lat.length; i++)
+            geoid[i] = tak.geoid(lat[i], lon[i]);
+    }
+
+    /** A path's points with their heights. */
+    private static final class Profile {
+        final Geo.Path path;
+        final double[] hae, geoid;
+
+        Profile(Geo.Path path, double[] hae, double[] geoid) {
+            this.path = path;
+            this.hae = hae;
+            this.geoid = geoid;
         }
     }
 
+    /** The profile method: heights at exactly the path's points. Used by profiles and LOS alike. */
+    private Profile profile(Geo.Path path) {
+        double[] hae = new double[path.size()], geoid = new double[path.size()];
+        heights(path.lat, path.lon, hae, geoid);
+        return new Profile(path, hae, geoid);
+    }
+
+    // ---- calls ----------------------------------------------------------------------------------
+
     @Override
-    public void bulkProfile(BulkProfileRequest request, StreamObserver<ProfileResponse> reply) {
-        ServerCallStreamObserver<ProfileResponse> out = (ServerCallStreamObserver<ProfileResponse>) reply;
-        try {
-            int n = request.getRequestsCount();
-            if (n > MAX_BULK_PROFILES)
-                throw Geo.invalid(n + " requests, max " + MAX_BULK_PROFILES);
-            for (int i = 0; i < n; i++) // all of them before sending any
-                checkProfile(request.getRequests(i), "requests[" + i + "].");
-            long deadline = deadline();
-            for (int i = 0; i < n && !out.isCancelled(); i++)
-                out.onNext(profile(request.getRequests(i), deadline));
-            out.onCompleted();
-        } catch (StatusException e) {
-            out.onError(e);
-        }
+    public ProfileResponse getProfile(ProfileRequest request) throws StatusException {
+        checkProfile(request, "");
+        return profileResponse(request);
     }
 
     @Override
-    public void getLineOfSight(LosRequest request, StreamObserver<LosResponse> reply) {
-        try {
-            checkLos(request, "");
-            reply.onNext(lineOfSight(request, deadline()));
-            reply.onCompleted();
-        } catch (StatusException e) {
-            reply.onError(e);
-        }
+    public List<ProfileResponse> bulkProfile(BulkProfileRequest request) throws StatusException {
+        int n = request.getRequestsCount();
+        if (n > MAX_BULK_PROFILES)
+            throw Geo.invalid(n + " requests, max " + MAX_BULK_PROFILES);
+        for (int i = 0; i < n; i++) // all of them before computing any
+            checkProfile(request.getRequests(i), "requests[" + i + "].");
+        List<ProfileResponse> out = new ArrayList<>(n);
+        for (ProfileRequest r : request.getRequestsList())
+            out.add(profileResponse(r));
+        return out;
     }
 
     @Override
-    public void bulkLineOfSight(BulkLosRequest request, StreamObserver<BulkLosResponse> reply) {
-        try {
-            int n = request.getRequestsCount();
-            if (n > MAX_BULK_LOS)
-                throw Geo.invalid(n + " requests, max " + MAX_BULK_LOS);
-            for (int i = 0; i < n; i++)
-                checkLos(request.getRequests(i), "requests[" + i + "].");
-            long deadline = deadline();
-            BulkLosResponse.Builder out = BulkLosResponse.newBuilder();
-            for (int i = 0; i < n; i++)
-                out.addResponses(lineOfSight(request.getRequests(i), deadline));
-            reply.onNext(out.build());
-            reply.onCompleted();
-        } catch (StatusException e) {
-            reply.onError(e);
-        }
+    public LosResponse getLineOfSight(LosRequest request) throws StatusException {
+        checkLos(request, "");
+        return lineOfSight(request);
     }
 
     @Override
-    public void bulkElevation(BulkElevationRequest request, StreamObserver<BulkElevationResponse> reply) {
-        try {
-            List<LatLon> points = request.getPointsList();
-            if (points.size() > MAX_BULK_POINTS)
-                throw Geo.invalid(points.size() + " points, max " + MAX_BULK_POINTS);
-            for (int i = 0; i < points.size(); i++)
-                Geo.check(points.get(i), "points[" + i + "]");
-
-            double[] lat = new double[points.size()], lon = new double[points.size()];
-            for (int i = 0; i < lat.length; i++) {
-                lat[i] = points.get(i).getLat();
-                lon[i] = points.get(i).getLon();
-            }
-            long deadline = deadline();
-            double[] hae = cache.elevations(lat, lon, deadline);
-            double[] geoid = cache.geoids(lat, lon, deadline);
-            BulkElevationResponse.Builder out = BulkElevationResponse.newBuilder();
-            for (int i = 0; i < lat.length; i++) {
-                boolean has = !Double.isNaN(hae[i]);
-                out.addResponses(ElevationResponse.newBuilder()
-                        .setLat(lat[i]).setLon(lon[i])
-                        .setHaeM(hae[i]).setMslM(has ? hae[i] - geoid[i] : Double.NaN)
-                        .setHasData(has));
-            }
-            reply.onNext(out.build());
-            reply.onCompleted();
-        } catch (StatusException e) {
-            reply.onError(e);
-        }
+    public BulkLosResponse bulkLineOfSight(BulkLosRequest request) throws StatusException {
+        int n = request.getRequestsCount();
+        if (n > MAX_BULK_LOS)
+            throw Geo.invalid(n + " requests, max " + MAX_BULK_LOS);
+        for (int i = 0; i < n; i++)
+            checkLos(request.getRequests(i), "requests[" + i + "].");
+        BulkLosResponse.Builder out = BulkLosResponse.newBuilder();
+        for (LosRequest r : request.getRequestsList())
+            out.addResponses(lineOfSight(r));
+        return out.build();
     }
 
     @Override
-    public void getGeoid(GeoidRequest request, StreamObserver<GeoidResponse> reply) {
-        try {
-            Geo.check(request.getPoint(), "point");
-            double lat = request.getPoint().getLat(), lon = request.getPoint().getLon();
-            double g = cache.geoids(new double[] { lat }, new double[] { lon }, deadline())[0];
-            reply.onNext(GeoidResponse.newBuilder().setLat(lat).setLon(lon).setGeoidM(g).build());
-            reply.onCompleted();
-        } catch (StatusException e) {
-            reply.onError(e);
+    public BulkElevationResponse bulkElevation(BulkElevationRequest request) throws StatusException {
+        List<LatLon> points = request.getPointsList();
+        if (points.size() > MAX_BULK_POINTS)
+            throw Geo.invalid(points.size() + " points, max " + MAX_BULK_POINTS);
+        for (int i = 0; i < points.size(); i++)
+            Geo.check(points.get(i), "points[" + i + "]");
+        double[] lat = new double[points.size()], lon = new double[points.size()];
+        for (int i = 0; i < lat.length; i++) {
+            lat[i] = points.get(i).getLat();
+            lon[i] = points.get(i).getLon();
         }
+        double[] hae = new double[lat.length], geoid = new double[lat.length];
+        heights(lat, lon, hae, geoid);
+        BulkElevationResponse.Builder out = BulkElevationResponse.newBuilder();
+        for (int i = 0; i < lat.length; i++) {
+            boolean has = !Double.isNaN(hae[i]);
+            out.addResponses(ElevationResponse.newBuilder()
+                    .setLat(lat[i]).setLon(lon[i])
+                    .setHaeM(hae[i]).setMslM(has ? hae[i] - geoid[i] : Double.NaN)
+                    .setHasData(has));
+        }
+        return out.build();
     }
 
     @Override
-    public void bulkGeoid(BulkGeoidRequest request, StreamObserver<BulkGeoidResponse> reply) {
-        try {
-            List<LatLon> points = request.getPointsList();
-            if (points.size() > MAX_BULK_POINTS)
-                throw Geo.invalid(points.size() + " points, max " + MAX_BULK_POINTS);
-            for (int i = 0; i < points.size(); i++)
-                Geo.check(points.get(i), "points[" + i + "]");
-            double[] lat = new double[points.size()], lon = new double[points.size()];
-            for (int i = 0; i < lat.length; i++) {
-                lat[i] = points.get(i).getLat();
-                lon[i] = points.get(i).getLon();
-            }
-            double[] g = cache.geoids(lat, lon, deadline());
-            BulkGeoidResponse.Builder out = BulkGeoidResponse.newBuilder();
-            for (int i = 0; i < lat.length; i++)
-                out.addResponses(GeoidResponse.newBuilder().setLat(lat[i]).setLon(lon[i]).setGeoidM(g[i]));
-            reply.onNext(out.build());
-            reply.onCompleted();
-        } catch (StatusException e) {
-            reply.onError(e);
-        }
+    public GeoidResponse getGeoid(GeoidRequest request) throws StatusException {
+        Geo.check(request.getPoint(), "point");
+        double lat = request.getPoint().getLat(), lon = request.getPoint().getLon();
+        return GeoidResponse.newBuilder().setLat(lat).setLon(lon).setGeoidM(tak.geoid(lat, lon)).build();
     }
 
     @Override
-    public void getStats(StatsRequest request, StreamObserver<StatsResponse> reply) {
-        StatsResponse.Builder out = StatsResponse.newBuilder()
-                .setProviderAttached(source.attached())
-                .setProviderAttachCount(source.attachCount())
-                .setUptimeMs(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
-        cache.stats(out);
-        reply.onNext(out.build());
-        reply.onCompleted();
+    public BulkGeoidResponse bulkGeoid(BulkGeoidRequest request) throws StatusException {
+        List<LatLon> points = request.getPointsList();
+        if (points.size() > MAX_BULK_POINTS)
+            throw Geo.invalid(points.size() + " points, max " + MAX_BULK_POINTS);
+        for (int i = 0; i < points.size(); i++)
+            Geo.check(points.get(i), "points[" + i + "]");
+        BulkGeoidResponse.Builder out = BulkGeoidResponse.newBuilder();
+        for (LatLon p : points)
+            out.addResponses(GeoidResponse.newBuilder().setLat(p.getLat()).setLon(p.getLon())
+                    .setGeoidM(tak.geoid(p.getLat(), p.getLon())));
+        return out.build();
     }
 
     // ---- checks -----------------------------------------------------------------------------
@@ -231,48 +221,40 @@ public final class TerrainService extends ElevationGrpc.ElevationImplBase {
             throw Geo.invalid(prefix + "height_reference: unknown value");
     }
 
-
     // ---- computations -----------------------------------------------------------------------
 
-    private ProfileResponse profile(ProfileRequest r, long deadline) throws StatusException {
+    private ProfileResponse profileResponse(ProfileRequest r) {
         Geo.Path path = r.getMaxPoints() == 0
                 ? Geo.polyline(r.getWaypointsList())
                 : Geo.resample(r.getWaypointsList(), r.getMaxPoints());
-        double[] hae = cache.elevations(path.lat, path.lon, deadline);
-        double[] geoid = cache.geoids(path.lat, path.lon, deadline);
+        Profile p = profile(path);
 
         ProfileResponse.Builder out = ProfileResponse.newBuilder().setLengthM(path.length);
         int noData = 0;
         for (int i = 0; i < path.size(); i++) {
-            boolean has = !Double.isNaN(hae[i]);
+            boolean has = !Double.isNaN(p.hae[i]);
             if (!has)
                 noData++;
             out.addPoints(ProfilePoint.newBuilder()
                     .setLat(path.lat[i]).setLon(path.lon[i]).setDistanceM(path.dist[i])
-                    .setHaeM(hae[i]).setMslM(has ? hae[i] - geoid[i] : Double.NaN)
+                    .setHaeM(p.hae[i]).setMslM(has ? p.hae[i] - p.geoid[i] : Double.NaN)
                     .setHasData(has));
         }
         return out.setNoDataCount(noData).build();
     }
 
     /**
-     * Samples the terrain along the great circle at the grid's spacing (~30 m), adds the earth's
-     * curvature (bulge, with the k-factor), and compares each sample with the straight line
-     * between the two ends. Samples without data don't block; the ends themselves aren't checked
-     * (the observer stands there).
+     * A profile from `from` to `to` at the grid's spacing (~30 m), then: add the earth's
+     * curvature (bulge, with the k-factor) and compare each point with the straight line between
+     * the two ends. Points without data don't block; the ends themselves aren't checked (the
+     * observer stands there).
      */
-    private LosResponse lineOfSight(LosRequest r, long deadline) throws StatusException {
+    private LosResponse lineOfSight(LosRequest r) {
         LatLon a = r.getFrom(), b = r.getTo();
         double range = Geo.distance(a.getLat(), a.getLon(), b.getLat(), b.getLon());
         int n = (int) Math.min(MAX_LOS_SAMPLES, Math.max(2, Math.ceil(range / TileCache.SPACING_M) + 1));
-
-        double[] lat = new double[n], lon = new double[n], p = new double[2];
-        for (int i = 0; i < n; i++) {
-            Geo.interpolate(a.getLat(), a.getLon(), b.getLat(), b.getLon(), (double) i / (n - 1), p);
-            lat[i] = p[0];
-            lon[i] = p[1];
-        }
-        double[] ground = cache.elevations(lat, lon, deadline);
+        Profile p = profile(Geo.resample(Arrays.asList(a, b), n));
+        double[] ground = p.hae;
 
         LosResponse.Builder out = LosResponse.newBuilder().setDistanceM(range).setSamples(n)
                 .setMinClearanceM(Double.NaN).setMinClearanceDistanceM(Double.NaN)
@@ -285,13 +267,10 @@ public final class TerrainService extends ElevationGrpc.ElevationImplBase {
                 fromHae = r.getFromHeightM();
                 toHae = r.getToHeightM();
                 break;
-            case MSL: {
-                double[] g = cache.geoids(new double[] { lat[0], lat[n - 1] },
-                        new double[] { lon[0], lon[n - 1] }, deadline);
-                fromHae = r.getFromHeightM() + g[0];
-                toHae = r.getToHeightM() + g[1];
+            case MSL:
+                fromHae = r.getFromHeightM() + p.geoid[0];
+                toHae = r.getToHeightM() + p.geoid[n - 1];
                 break;
-            }
             default: // AGL
                 if (Double.isNaN(ground[0]) || Double.isNaN(ground[n - 1]))
                     return out.setResult(LosResponse.Result.NO_DATA)
@@ -314,7 +293,7 @@ public final class TerrainService extends ElevationGrpc.ElevationImplBase {
                 prevClear = Double.NaN;
                 continue;
             }
-            double d = range * i / (n - 1);
+            double d = p.path.dist[i];
             double bulge = d * (range - d) / (2 * effectiveRadius); // the earth curving up into the path
             double line = fromHae + (toHae - fromHae) * d / range;
             double clear = line - (ground[i] + bulge);
@@ -327,11 +306,12 @@ public final class TerrainService extends ElevationGrpc.ElevationImplBase {
                 // where between the previous sample and this one the line met the terrain
                 double t = prevClear > 0 ? prevClear / (prevClear - clear) : 1;
                 double hitD = prevD + (d - prevD) * t;
-                Geo.interpolate(a.getLat(), a.getLon(), b.getLat(), b.getLon(), hitD / range, p);
-                double prevGround = i == 1 ? ground[0] : ground[i - 1];
+                double[] hit = new double[2];
+                Geo.interpolate(a.getLat(), a.getLon(), b.getLat(), b.getLon(), hitD / range, hit);
+                double prevGround = ground[i - 1];
                 double hitGround = prevClear > 0 && !Double.isNaN(prevGround)
                         ? prevGround + (ground[i] - prevGround) * t : ground[i];
-                out.setIntersection(LatLon.newBuilder().setLat(p[0]).setLon(p[1]))
+                out.setIntersection(LatLon.newBuilder().setLat(hit[0]).setLon(hit[1]))
                         .setIntersectionDistanceM(hitD)
                         .setIntersectionHaeM(hitGround);
             }
@@ -343,12 +323,5 @@ public final class TerrainService extends ElevationGrpc.ElevationImplBase {
         return out.setResult(blocked ? LosResponse.Result.BLOCKED : LosResponse.Result.VISIBLE)
                 .setNoDataCount(noData)
                 .build();
-    }
-
-    /** System.nanoTime() by which the call must finish: the client's deadline, or 30 s. */
-    private static long deadline() {
-        Deadline d = Context.current().getDeadline();
-        long left = d != null ? d.timeRemaining(TimeUnit.NANOSECONDS) : DEFAULT_TIMEOUT_NANOS;
-        return System.nanoTime() + left;
     }
 }

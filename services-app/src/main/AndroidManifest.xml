@@ -5,16 +5,15 @@
     <queries>
         <package android:name="com.atakmap.app.civ" />
         <package android:name="com.atakmap.app.mil" />
-        <!-- The ATAK plugin, whose TAK terrain service this app calls (TakTerrain). -->
-        <package android:name="com.atakmap.android.localsvctemplate.plugin" />
     </queries>
 
     <application
         android:allowBackup="false"
         android:label="@string/app_name">
 
-        <!-- The gRPC services. exported=true because ATAK (a different app) binds to it; the
-             security policy in LocalServiceHost only lets ATAK in. -->
+        <!-- The gRPC services, and (action com.example.localservices.TERRAIN) where the plugin
+             registers its TAK terrain service. exported=true because ATAK (a different app)
+             binds to it; both only let ATAK in. -->
         <service
             android:name=".LocalServiceHost"
             android:exported="true" />

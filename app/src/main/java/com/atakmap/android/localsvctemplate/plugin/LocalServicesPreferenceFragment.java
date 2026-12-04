@@ -10,7 +10,7 @@ import com.atakmap.android.preference.PluginPreferenceFragment;
 
 /**
  * The plugin's settings, under ATAK's Settings > Tool Preferences: where the services run (on
- * this device, or a remote host:port). The coverage settings are in the coverage dialog.
+ * this device, or a remote host:port), and the terrain service's tile cache. The coverage settings are in the coverage dialog.
  */
 public class LocalServicesPreferenceFragment extends PluginPreferenceFragment {
 
@@ -18,6 +18,8 @@ public class LocalServicesPreferenceFragment extends PluginPreferenceFragment {
     public static final String KEY = "localsvc_preferences";
     public static final String LOCAL = "localsvc_local";
     public static final String REMOTE = "localsvc_remote";
+    /** The terrain service's tile cache: on (default), or straight to ATAK's getElevation. */
+    public static final String TILE_CACHE = "localsvc_terrain_tile_cache";
 
     // ATAK makes this fragment again with the no-argument constructor (e.g. after rotation), so
     // what it needs is kept statically, set by the plugin when it registers the screen.
