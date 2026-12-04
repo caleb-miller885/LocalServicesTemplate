@@ -74,13 +74,6 @@ public class TakElevation extends ITakElevation.Stub implements ServiceConnectio
         terrain = null;
     }
 
-    /** The binding can't recover (the plugin was reinstalled): bind afresh. */
-    @Override
-    public void onBindingDied(ComponentName name) {
-        stop();
-        start();
-    }
-
     // ---- ATAK's elevation -----------------------------------------------------------------------
 
     /**
