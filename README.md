@@ -37,7 +37,7 @@ STATUS
 
 Template. The plugin's unit tests (terrain service, pickers) pass on a PC. The
 plugin builds against the ATAK 5.7.0 CIV SDK with gRPC 1.84.0, using the services' contract as a
-published library (`com.example:services-proto:3.1.0` from Maven local); the local services app
+published library (`com.example:services-proto:3.2.0` from Maven local); the local services app
 (`services-app/`) builds as its own APK. **Run end to end on an Android emulator** (ATAK 5.7.0
 CIV, both APKs, real SRTM 1" data converted to DTED2 around Adelaide): a 10 km coverage map at
 30 m cells takes ~8 s. **Not yet run on a real device.**
@@ -1031,12 +1031,12 @@ versioned libraries: `com.example:services-proto` (the generated code: the contr
 needs the contract:
 
 ```groovy
-implementation 'com.example:services-proto:3.1.0'    // app/build.gradle
+implementation 'com.example:services-proto:3.2.0'    // app/build.gradle
 ```
 
 ```
-services build:  .proto ──protoc──► services-proto-3.1.0.jar ────────────┐
-                 PropagationService, ... ──javac──► services-impl-3.1.0.jar ─┴─publish──► Maven repo
+services build:  .proto ──protoc──► services-proto-3.2.0.jar ────────────┐
+                 PropagationService, ... ──javac──► services-impl-3.2.0.jar ─┴─publish──► Maven repo
 plugin build:                      Maven repo ──► app (services-proto only: no protoc, no service code)
 services app:    ../services from source (includeBuild) ──► services-app (services-impl)
 ```

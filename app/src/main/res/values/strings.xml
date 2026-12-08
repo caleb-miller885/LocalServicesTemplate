@@ -20,6 +20,7 @@
 
     <!-- Action icons along the top (descriptions, shown on long-press) -->
     <string name="action_zones">Draw zones</string>
+    <string name="action_links">Links between the ticked nodes</string>
     <string name="action_coverage">Coverage for the ticked nodes</string>
     <string name="action_examples">Examples</string>
     <string name="action_settings">Settings</string>
@@ -41,5 +42,8 @@
     <string name="zone_ops">Draw area of operations</string>
     <string name="zone_undo">Undo</string>
     <string name="zone_done">End Shape</string>
+    <string name="links_generate">Generate links</string>
+    <string name="links_visible">Show or hide links</string>
+    <string name="links_auto">Auto links (recalculate when a ticked node moves 30 m)</string>
 
 </resources>

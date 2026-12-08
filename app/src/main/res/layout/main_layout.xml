@@ -24,6 +24,14 @@
             android:src="@drawable/ic_zone_toolbar"
             android:tooltipText="@string/action_zones" />
 
+        <!-- the links toolbar: links between the ticked nodes -->
+        <ImageButton
+            android:id="@+id/action_links"
+            style="@style/actionIcon"
+            android:contentDescription="@string/action_links"
+            android:src="@drawable/ic_links"
+            android:tooltipText="@string/action_links" />
+
         <!-- coverage dialog for the ticked nodes -->
         <ImageButton
             android:id="@+id/action_coverage"

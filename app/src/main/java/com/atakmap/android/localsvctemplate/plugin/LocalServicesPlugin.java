@@ -14,6 +14,8 @@ import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageDialog;
 import com.atakmap.android.localsvctemplate.plugin.coverage.CoverageMap;
 import com.atakmap.android.localsvctemplate.plugin.equipment.EquipmentDialog;
 import com.atakmap.android.localsvctemplate.plugin.landing.LandingPane;
+import com.atakmap.android.localsvctemplate.plugin.links.LinkService;
+import com.atakmap.android.localsvctemplate.plugin.links.LinkToolbar;
 import com.atakmap.android.localsvctemplate.plugin.terrain.TakElevation;
 import com.example.elevation.TerrainServiceIPC;
 import com.atakmap.android.localsvctemplate.plugin.model.DetailsProvider;
@@ -76,6 +78,11 @@ public class LocalServicesPlugin implements IPlugin {
     private ZoneTool exclusionTool;
     private ZoneTool aoTool;
     private ZoneToolbar zoneToolbar;
+
+    // Links between the ticked nodes (links/), drawn in their own map group, and the toolbar
+    // that drives them.
+    private LinkService links;
+    private LinkToolbar linkToolbar;
 
     // Every node, waypoint and zone (model/), the details-page section that shows them, and the
     // map group the demo nodes live in.
@@ -173,6 +180,8 @@ public class LocalServicesPlugin implements IPlugin {
                 registry.onItem(item);
         detailsProvider = new DetailsProvider(mv.getContext(), registry);
         detailsProvider.register();
+        links = new LinkService(mv, registry);
+        linkToolbar = new LinkToolbar(pluginContext, mv, links);
         // made now, not on the first render: it deletes coverage left on the map by an earlier
         // run that ended without onStop (restart, crash)
         coverage = new CoverageMap(mv);
@@ -218,6 +227,8 @@ public class LocalServicesPlugin implements IPlugin {
         for (String type : ITEM_EVENTS)
             mv.getMapEventDispatcher().removeMapEventListener(type, itemListener);
         detailsProvider.unregister();
+        linkToolbar.dispose();
+        links.dispose();   // before registry.clear(): it stops listening to the node markers
         if (nodeGroup != null) {
             mv.getRootGroup().removeGroup(nodeGroup);
             nodeGroup = null;
@@ -268,6 +279,7 @@ public class LocalServicesPlugin implements IPlugin {
     private void bindViews(View view) {
         MapView mv = MapView.getMapView();
         view.findViewById(R.id.action_zones).setOnClickListener(v -> ZoneToolbar.toggle());
+        view.findViewById(R.id.action_links).setOnClickListener(v -> LinkToolbar.toggle());
         view.findViewById(R.id.action_coverage).setOnClickListener(v -> {
             List<NodeDto> nodes = registry.selectedNodes();
             List<GeoPoint> sites = new ArrayList<>();

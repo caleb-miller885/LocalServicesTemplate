@@ -291,7 +291,7 @@ dependencies {
     // The services' contract: the generated gRPC lite code (stubs and messages), published by the
     // services build (../services). The services themselves run in their own app (../services-app).
     // Pin the exact version; no protoc runs in this build. See README.md.
-    implementation 'com.example:services-proto:3.1.0'
+    implementation 'com.example:services-proto:3.2.0'
 
     // gRPC transports:
     //   grpc-binder - talks to the services running on this device (Android Binder, no network)

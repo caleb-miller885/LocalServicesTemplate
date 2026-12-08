@@ -16,7 +16,8 @@ import java.util.Set;
 /**
  * Every node, waypoint and zone the plugin knows, by map item UID: the source of truth. It's fed
  * by one map listener (ITEM_ADDED / ITEM_REFRESH / ITEM_REMOVED → {@link #onItem} /
- * {@link #remove}). It tells nobody when it changes: it's plain shared data. Whoever changes it and
+ * {@link #remove}). It tells nobody when it changes (except the selection, see
+ * {@link #setOnSelectionChanged}): it's plain shared data. Whoever changes it and
  * has something on screen redraws that itself, and everyone else reads it when they need it.
  *
  * Assignment: a new zone starts with the nodes ticked in the node list; after that only
@@ -54,6 +55,8 @@ public class Registry {
     private final Map<String, ZoneDto> zones = new LinkedHashMap<>();
     /** Nodes ticked in the node list. Lock: itself (see the class comment). */
     private final Set<NodeDto> selected = new LinkedHashSet<>();
+    /** Told after the selection changes; null for nobody. */
+    private volatile Runnable onSelectionChanged;
 
     public Collection<NodeDto> nodes() {
         return nodes.values();
@@ -116,12 +119,27 @@ public class Registry {
 
     /** Ticks or unticks a node in the node list. Any thread. */
     public void select(NodeDto node, boolean on) {
+        boolean changed;
         synchronized (selected) {
-            if (on)
-                selected.add(node);
-            else
-                selected.remove(node);
+            changed = on ? selected.add(node) : selected.remove(node);
         }
+        if (changed)
+            selectionChanged();
+    }
+
+    /**
+     * The one exception to "tells nobody": whoever follows the selection (the link service) is
+     * told after a tick, an untick, or a ticked node going away, on the thread that changed it.
+     * One listener; null to stop.
+     */
+    public void setOnSelectionChanged(Runnable listener) {
+        onSelectionChanged = listener;
+    }
+
+    private void selectionChanged() {
+        Runnable r = onSelectionChanged;
+        if (r != null)
+            r.run();
     }
 
     /** Whether a node is ticked in the node list. Any thread. */
@@ -159,11 +177,14 @@ public class Registry {
     public boolean remove(String uid) {
         NodeDto node = nodes.remove(uid);
         if (node != null) {
+            boolean wasSelected;
             synchronized (selected) {
-                selected.remove(node);
+                wasSelected = selected.remove(node);
             }
             for (ZoneDto z : zones.values())
                 z.nodes.remove(node);
+            if (wasSelected)
+                selectionChanged();
         }
         // | not ||: all three removes must run
         return node != null | waypoints.remove(uid) != null | zones.remove(uid) != null;

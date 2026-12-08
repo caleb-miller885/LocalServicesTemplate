@@ -1,0 +1,44 @@
+// Links: which nodes can talk to which. The plugin draws any list of Links the same way, whatever
+// produced it; this service is one source (theoretical links).
+syntax = "proto3";
+
+package links;
+
+option java_package = "com.example.links.proto";
+option java_multiple_files = true;
+
+service Links {
+  // The theoretical links between the given nodes. Only pairs that have a link are returned.
+  rpc Calculate (LinksRequest) returns (LinksResponse);
+}
+
+message LatLon {
+  double lat = 1;   // degrees, -90..90
+  double lon = 2;   // degrees, -180..180
+}
+
+message Node {
+  string uid = 1;   // the node's map item UID
+  LatLon position = 2;
+}
+
+message LinksRequest {
+  repeated Node nodes = 1;
+}
+
+message LinksResponse {
+  repeated Link links = 1;
+}
+
+message Link {
+  enum Quality {
+    UNKNOWN = 0;
+    GOOD = 1;
+    MARGINAL = 2;
+    POOR = 3;
+  }
+  string from_uid = 1;   // node UIDs; the order means nothing
+  string to_uid = 2;
+  Quality quality = 3;
+  string label = 4;      // e.g. "2.1 km"
+}
